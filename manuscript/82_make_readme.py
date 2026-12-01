@@ -56,6 +56,87 @@ mx_m1 = MC[(MC.model == "M1") & (MC.elpd_diff_vs_M2 > 2 * MC.se_diff_vs_M2)].elp
 pb = sorted(x for x in m2[["pB_chi2", "pB_sd", "pB_max", "pB_min"]].values.ravel() if x >= 0.05)
 hashes = [l.split("  ", 2) for l in (R / "docs/preregistration/PREREGISTRATION_hashes.log").read_text().splitlines() if re.search(r"PREREGISTRATION_3[3789]|PREREGISTRATION_42|CORRECTION_5", l) and not re.search(r"climate|A8\.1 ", l, re.I)]   # climate work is ongoing: not listed
 
+# ---- Plans 49 / 49a / 49b: one-stage, MRP/MRPW and cascade-step models (outputs/onestage) ----
+OSD = R / "outputs/onestage"
+M1a = pd.read_csv(OSD / "compare_M1a_vs_M0.csv").set_index("term"); M1c = pd.read_csv(OSD / "compare_M1c_vs_M0.csv").set_index("term")
+n_agree, n_terms = int((M1a.dlog.abs() < 0.10).sum()), len(M1a)
+w_shift = float((np.log(M1c.OR) - np.log(M1a.OR)).abs().max())
+SSA = pd.read_csv(OSD / "compare_M2_ssa.csv"); SSA["d"] = SSA.est - SSA.db; mrp_max = float(SSA.d.abs().max())
+LOO = pd.read_csv(OSD / "M3_loo_compare.csv").set_index("model"); LOOb = pd.read_csv(OSD / "M3b_cumthres_vs_pcm.csv").set_index("model")
+MBs = pd.read_csv(OSD / "stan_MB_summary.csv"); MBb = MBs[MBs.variable.str.match(r"^b\[")].set_index(["term", "step"])
+mb_div = int(re.findall(r"divergences (\d+)", (OSD / "log_MB.txt").read_text())[-1])
+mb = lambda t, k: (lambda r: ci(np.exp(r["mean"]), np.exp(r["q2.5"]), np.exp(r["q97.5"])))(MBb.loc[(t, k)])
+mbor = lambda t, k: float(np.exp(MBb.loc[(t, k), "mean"]))
+LOOLAB = {"srcs": "Sequential, step-specific effects", "pcmcs": "Adjacent category (partial credit), step-specific effects",
+          "pcm": "Adjacent category (partial credit), common effects", "sr": "Sequential, common effects", "cum": "Cumulative (proportional odds), common effects"}
+loo_rows = "\n".join(f"| {LOOLAB[m]} | {r.elpd_diff:.1f} | {r.se_diff:.1f} |" for m, r in LOO.iterrows())
+OSLAB = [("vtypeboth", "Physical and sexual violence (vs physical only)"), ("maritalformer", "Formerly in union"), ("working", "Currently working"),
+         ("perpboth", "Partner and non-partner perpetrators"), ("maritalnever", "Never in union"), ("educsecondary+", "Secondary or higher education"),
+         ("urban", "Urban residence"), ("wealthq", "Household wealth (per quintile)")]
+os_rows = "\n".join(f"| {lab} | {ci(M1a.loc[t, 'OR0'], M1a.loc[t, 'lo0'], M1a.loc[t, 'hi0'])} | {ci(M1a.loc[t, 'OR'], M1a.loc[t, 'OR_lo'], M1a.loc[t, 'OR_hi'])} | {M1a.loc[t, 'dlog']:+.2f} |" for t, lab in OSLAB)
+MBLAB = [("vtypeboth", "Physical and sexual violence (vs physical only)"), ("maritalformer", "Formerly in union (vs currently)"),
+         ("perpnonpartner", "Non-partner perpetrator only (vs partner)"), ("perpboth", "Partner and non-partner perpetrators"),
+         ("urban", "Urban residence (vs rural)"), ("working", "Currently working"), ("private", "Interview fully private"),
+         ("justify", "Justifies wife-beating"), ("educsecondaryP", "Secondary or higher education (vs none)"), ("wealthq", "Household wealth (per quintile)")]
+mb_rows = "\n".join(f"| {lab} | {mb(t, 1)} | {mb(t, 2)} | {mb(t, 3)} |" for t, lab in MBLAB)
+nMBw = None
+_hl = (R.parent / "docs/hashes.log").read_text().splitlines()
+hashes49 = [[_hl[i], _hl[i + 1].split()[0], _hl[i + 2]] for i in range(len(_hl) - 2)
+            if re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d", _hl[i]) and re.search(r"(PLAN|RESULTS)_49", _hl[i + 1])]
+
+TOP_NEW = (f"> **New (November 2026, Plans 49–49b):** a one-stage model fitted to all {M1a.n.iloc[0]:,} women at once reproduces the two-stage odds ratios "
+           f"({n_agree} of {n_terms} within 0.10 on the log scale); MRP and weighted MRP (MRPW) reproduce the design-based percentages to within {mrp_max:.1f} percentage points; "
+           f"and modelling the cascade as **steps** (told → sought help → formal help) shows that some factors act only at one step, e.g. urban residence matters only for reaching "
+           f"formal services (OR {mbor('urban', 3):.2f}), and a non-partner perpetrator raises formal help (OR {mbor('perpnonpartner', 3):.2f}) but not telling. See [§4.5](#45-one-stage-and-cascade-step-models-plans-4949b) and [§5.7](#57-one-stage-and-cascade-step-models-plans-4949b).")
+
+SEC45 = r'''### 4.5 One-stage and cascade-step models (Plans 49–49b)
+
+**One-stage model (M1).** All women are modelled together; the survey design enters as varying intercepts for survey $s$, stratum $h$ and PSU $g$, and every country has its own coefficients drawn from the same region hierarchy and priors as stage 2 (§4.3):
+
+$$\mathrm{logit}\Pr(y_i=1)=\alpha_{s(i)}+\eta_{h(i)}+\gamma_{g(i)}+\mathbf x_i^{\top}\boldsymbol\beta_{c(i)},\qquad \beta_{cj}=\mu_j+\omega_j u_{r(c)j}+\tau_j z_{cj}$$
+
+M1a uses the stage-2 countries; M1b adds Southern Africa; M1c adds the centred log survey weight as a covariate (do weights carry information beyond the design?); M1w is weighted pseudo-likelihood.
+
+**MRP and MRPW (M2).** Country and regional percentages by multilevel regression and post-stratification: unweighted MRP, weighted MRP, and MRPW (Gelman, Si, West and Gabry), which models the outcome given the log weight $v_i$ jointly with a model for the weights,
+$v_i\sim\mathcal N(g_{s(i)}+\eta^{(v)}_{h(i)}+\gamma_{\text{age}}a_i,\ \sigma_{v,s(i)})$, and integrates over the population distribution of $v$ in each post-stratification cell.
+
+**The cascade as ordered levels (M3).** Each survivor has one level $Y_i\in\{0,1,2,3\}$ = told no one, told only, informal help, formal help. Three ordinal forms, each with *common* effects ($\boldsymbol\beta$) or *step-specific* effects ($\boldsymbol\beta_k$):
+
+| Model | Equation | Question it answers |
+|---|---|---|
+| Cumulative (proportional odds) | $\mathrm{logit}\Pr(Y_i\ge k)=\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta$ | reaching **at least** level $k$ |
+| Sequential (stopping / continuation ratio) | $\mathrm{logit}\Pr(Y_i\ge k\mid Y_i\ge k-1)=\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta_k$ | taking step $k$, **given** step $k-1$ was reached |
+| Adjacent category (partial credit) | $\mathrm{logit}\Pr(Y_i=k\mid Y_i\in\{k-1,k\})=\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta_k$ | being at level $k$ rather than $k-1$ |
+
+The sequential likelihood factorises into one Bernoulli term per step a woman was at risk of, so it is fitted as a logistic regression on expanded rows (a woman who told someone but sought no help contributes $y=1$ at step 1 and $y=0$ at step 2, and nothing at step 3):
+
+$$\Pr(Y_i=k)=\prod_{m=1}^{k}\pi_{im}\,(1-\pi_{i,k+1})^{\mathbb 1[k<3]},\qquad \pi_{ik}=\mathrm{logit}^{-1}(\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta_k)$$
+
+**Multilevel step model (MB, Plan 49a).** The sequential model with country-varying step intercepts and step-specific slopes, plus survey and PSU intercepts:
+
+$$\mathrm{logit}\Pr(y_{ik}=1)=\bar a_k+\sigma_c\,\xi_{k,c(i)}+\sigma_s\,\zeta_{k,s(i)}+\sigma_h\,u_{h(i)}+\sum_j\big(b_{kj}+t_{kj}\,z_{k,c(i),j}\big)x_{ij}$$
+
+$$\bar a_k\sim\mathcal N(-0.85,1.5),\quad b_{kj}\sim\mathcal N(0,1),\quad t_{kj}\sim\text{Half-Normal}(0.5),\quad \sigma_c,\sigma_s,\sigma_h\sim\text{Exp}(1),\quad \xi,\zeta,u,z\sim\mathcal N(0,1)$$
+
+$\exp(b_{kj})$ is the pooled odds ratio of factor $j$ at step $k$ and $t_{kj}$ its between-country SD. Code: [`onestage/96_seq_data.R`](onestage/96_seq_data.R) (expanded rows), [`onestage/m_seq_mb.stan`](onestage/m_seq_mb.stan), [`onestage/98b_stan_mb.R`](onestage/98b_stan_mb.R); M1 in [`onestage/m1_onestage.stan`](onestage/m1_onestage.stan) and [`onestage/91_m1_onestage.R`](onestage/91_m1_onestage.R); MRPW in [`onestage/m2_mrpw.stan`](onestage/m2_mrpw.stan); M3 (brms) in [`onestage/93_m3_ordinal.R`](onestage/93_m3_ordinal.R). A worked explanation is in [`methods_walkthrough/step_models.qmd`](methods_walkthrough/step_models.qmd).
+
+'''
+
+SEC57 = (r'''### 5.7 One-stage and cascade-step models (Plans 49–49b)
+
+**One-stage reproduces two-stage.** ''' + f"{n_agree} of {n_terms} pooled log odds ratios from the one-stage model M1a are within 0.10 of the two-stage estimates ({M1a.countries.iloc[0]} countries, {M1a.n.iloc[0]:,} women; seeking any help) M1a sampling: R̂ ≤ {M1a.rhat_max.iloc[0]:.3f}, {int(M1a.divergences.iloc[0])} divergent transitions. "
+ f"Adding the survey weight as a covariate (M1c) moved no log odds ratio by more than {w_shift:.2f}: the weights carry little information beyond the design terms. "
+ f"MRP and MRPW percentages for all countries were within {mrp_max:.1f} percentage points of the design-based estimates for telling, seeking any help and formal help.\n\n"
+ "| Factor (sought any help) | Two-stage OR (95% CrI) | One-stage M1a OR (95% CrI) | Δ log OR |\n|---|---|---|---|\n" + os_rows + "\n\n"
+ "**Which ordinal form fits (PSIS-LOO; higher is better, difference from the best model).**\n\n| Model | ELPD difference | SE |\n|---|---|---|\n" + loo_rows + "\n\n"
+ f"A single odds ratio per factor across the cascade is rejected (common-effect models lose by {-LOO.loc['pcm','elpd_diff']:.0f}–{-LOO.loc['cum','elpd_diff']:.0f}). "
+ f"Sequential and adjacent-category models tie once effects are step-specific ({LOO.loc['pcmcs','elpd_diff']:.1f}, SE {LOO.loc['pcmcs','se_diff']:.1f}); the sequential form is used because it matches the process. "
+ f"A cumulative model with survey-specific thresholds is indistinguishable from partial credit (Δ {LOOb.elpd_diff.min():.1f}, SE {LOOb.se_diff.max():.1f}; Plan 49b).\n\n"
+ "**Where each factor acts (multilevel step model MB; odds ratio for taking each step, 95% CrI).**\n\n"
+ "| Factor | Step 1: told anyone | Step 2: sought help, given told | Step 3: formal help, given sought |\n|---|---|---|---|\n" + mb_rows + "\n\n"
+ f"Both types of violence and being formerly in union raise every step. Urban residence matters only at the formal step, and a non-partner perpetrator raises formal help but slightly lowers seeking help once told. "
+ f"Computation: R̂ ≤ {MBs.rhat.max():.3f}, bulk ESS ≥ {MBs.ess_bulk.min():.0f}, {mb_div} divergent transitions.\n\n")
+
 md = f"""# Help-seeking after violence among adolescents and young people in sub-Saharan Africa
 
 Code for a multi-country analysis of disclosure and help-seeking after physical and sexual violence among young people aged 13–24 years,
@@ -63,8 +144,10 @@ using **{nS} Demographic and Health Surveys (DHS) from {nC} countries** and **ei
 
 > **Status:** manuscript in preparation (Oxford Martin Programme on Climate and Child Health / Accelerate Hub, University of Oxford).
 > Results below are from the current pre-registered analysis, including **Correction 5** (November 2026: country models with separation refitted with Firth's penalised likelihood; seven DHS surveys without GPS data added; zero-event surveys in the trend inputs given a continuity correction), and may change before publication. The survey data are **not** included (see [Data](#2-data)).
+>
+{TOP_NEW}
 
-**Contents:** [1 Questions](#1-questions) · [2 Data](#2-data) · [3 Pipeline](#3-analysis-pipeline) · [4 Model](#4-model-construction) · [5 Results](#5-results) · [6 Reproduce](#6-repository-structure-and-how-to-reproduce) · [7 Pre-registration](#7-pre-registration) · [8 Software](#8-software)
+**Contents:** [1 Questions](#1-questions) · [2 Data](#2-data) · [3 Pipeline](#3-analysis-pipeline) · [4 Model](#4-model-construction) · [5 Results](#5-results) · [5.7 Step models](#57-one-stage-and-cascade-step-models-plans-4949b) · [6 Reproduce](#6-repository-structure-and-how-to-reproduce) · [7 Pre-registration](#7-pre-registration) · [8 Software](#8-software)
 
 ---
 
@@ -314,7 +397,7 @@ $$\\theta_{{jk}}=\\mu_k+\\delta_k x_j+\\omega_k u_{{r(j)}}+\\tau_k z_j,\\qquad x
 
 Code: [`harmonised/73_p37_country_models.R`](harmonised/73_p37_country_models.R) and [`harmonised/74_p37_pool.py`](harmonised/74_p37_pool.py). exp(μ) is the pooled OR (programmes weighted equally), exp(μ ∓ δ/2) the DHS and VACS ORs, and exp(δ) their ratio; the surveys *agree* if the 95% CrI of exp(δ) includes 1 and both estimates share a sign with probability > 0.9.
 
-## 5. Results
+{SEC45}## 5. Results
 
 ### 5.1 The disclosure cascade (DHS, young women 15–24 years)
 
@@ -389,7 +472,7 @@ Southern Africa has no repeated surveys, so its trend is not estimated.
 
 <p align="center"><img src="docs/figures/figS_ppc.png" width="700" alt="Posterior predictive checks"></p>
 
-## 6. Repository structure and how to reproduce
+{SEC57}## 6. Repository structure and how to reproduce
 
 | Folder | Scripts | Purpose |
 |---|---|---|
@@ -403,6 +486,9 @@ Southern Africa has no repeated surveys, so its trend is not estimated.
 | `figures/` | `61b`, `61c`, `61d`, `61e` | figures |
 | `manuscript/` | `71_build_latex_manuscript.py`, `manuscript_appendix.py`, `72_verify_manuscript_numbers.py` | manuscript, appendix, independent number check |
 | `methods_walkthrough/` | `76_step_by_step_guide_codes_weights.Rmd`, `75_disclosure_walkthrough_brms.Rmd` | teaching versions: survey codes and weights; the full analysis in tidyverse + brms |
+| `onestage/` | `90_prep.R`, `91_m1_onestage.R`, `92_m2_mrpw.R`, `93_m3_ordinal.R`, `94_design_based.R`, `95_compare.R`, `96_seq_data.R`, `98b_stan_mb.R`, `99_export_readme_tables.R` and the `.stan` programs | one-stage, MRP/MRPW and cascade-step models (Plans 49–49b) |
+| `review/` | `88b_country_pages_violence_reporting.R` | one page per country: survey-level violence and reporting rates by year, coloured by DHS questionnaire phase (4–6 vs 7–9) |
+| `methods_walkthrough/` | `methods_core.qmd`, `step_models.qmd` | worked notes: the core two-stage analysis in Stan, and the step models |
 
 Scripts are run from the project folder, with all scripts placed in its `analysis/` folder (the repository groups them by step), the DHS files in `data/raw/dhs_ir/` and two environment variables: `RR` (project folder) and `FIRTH` (path to `firth_helper.R`), e.g. `export RR=$PWD FIRTH=$PWD/analysis/firth_helper.R P33_SCOPE=youth AGE_CONT=1`. VACS files are read from `~/Documents/OMS VACS Climate Violence`.
 
@@ -413,7 +499,7 @@ The documents will be released with the paper; the time stamps and hashes below 
 
 | Time stamp | SHA-256 (first 16) | Stage |
 |---|---|---|
-""" + "\n".join(f"| {h[0][:16]} | `{h[1][:16]}` | {h[2].replace('|', '/').replace('_', ' ')} |" for h in hashes if len(h) == 3) + f"""
+""" + "\n".join(f"| {h[0][:16]} | `{h[1][:16]}` | {h[2].replace('|', '/').replace('_', ' ')} |" for h in hashes + hashes49 if len(h) == 3) + f"""
 
 ## 8. Software
 

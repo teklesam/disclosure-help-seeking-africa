@@ -5,8 +5,10 @@ using **71 Demographic and Health Surveys (DHS) from 33 countries** and **eight 
 
 > **Status:** manuscript in preparation (Oxford Martin Programme on Climate and Child Health / Accelerate Hub, University of Oxford).
 > Results below are from the current pre-registered analysis, including **Correction 5** (November 2026: country models with separation refitted with Firth's penalised likelihood; seven DHS surveys without GPS data added; zero-event surveys in the trend inputs given a continuity correction), and may change before publication. The survey data are **not** included (see [Data](#2-data)).
+>
+> **New (November 2026, Plans 49–49b):** a one-stage model fitted to all 50,080 women at once reproduces the two-stage odds ratios (16 of 18 within 0.10 on the log scale); MRP and weighted MRP (MRPW) reproduce the design-based percentages to within 0.3 percentage points; and modelling the cascade as **steps** (told → sought help → formal help) shows that some factors act only at one step, e.g. urban residence matters only for reaching formal services (OR 1.47), and a non-partner perpetrator raises formal help (OR 2.13) but not telling. See [§4.5](#45-one-stage-and-cascade-step-models-plans-4949b) and [§5.7](#57-one-stage-and-cascade-step-models-plans-4949b).
 
-**Contents:** [1 Questions](#1-questions) · [2 Data](#2-data) · [3 Pipeline](#3-analysis-pipeline) · [4 Model](#4-model-construction) · [5 Results](#5-results) · [6 Reproduce](#6-repository-structure-and-how-to-reproduce) · [7 Pre-registration](#7-pre-registration) · [8 Software](#8-software)
+**Contents:** [1 Questions](#1-questions) · [2 Data](#2-data) · [3 Pipeline](#3-analysis-pipeline) · [4 Model](#4-model-construction) · [5 Results](#5-results) · [5.7 Step models](#57-one-stage-and-cascade-step-models-plans-4949b) · [6 Reproduce](#6-repository-structure-and-how-to-reproduce) · [7 Pre-registration](#7-pre-registration) · [8 Software](#8-software)
 
 ---
 
@@ -256,6 +258,37 @@ $$\theta_{jk}=\mu_k+\delta_k x_j+\omega_k u_{r(j)}+\tau_k z_j,\qquad x_j=-\tfrac
 
 Code: [`harmonised/73_p37_country_models.R`](harmonised/73_p37_country_models.R) and [`harmonised/74_p37_pool.py`](harmonised/74_p37_pool.py). exp(μ) is the pooled OR (programmes weighted equally), exp(μ ∓ δ/2) the DHS and VACS ORs, and exp(δ) their ratio; the surveys *agree* if the 95% CrI of exp(δ) includes 1 and both estimates share a sign with probability > 0.9.
 
+### 4.5 One-stage and cascade-step models (Plans 49–49b)
+
+**One-stage model (M1).** All women are modelled together; the survey design enters as varying intercepts for survey $s$, stratum $h$ and PSU $g$, and every country has its own coefficients drawn from the same region hierarchy and priors as stage 2 (§4.3):
+
+$$\mathrm{logit}\Pr(y_i=1)=\alpha_{s(i)}+\eta_{h(i)}+\gamma_{g(i)}+\mathbf x_i^{\top}\boldsymbol\beta_{c(i)},\qquad \beta_{cj}=\mu_j+\omega_j u_{r(c)j}+\tau_j z_{cj}$$
+
+M1a uses the stage-2 countries; M1b adds Southern Africa; M1c adds the centred log survey weight as a covariate (do weights carry information beyond the design?); M1w is weighted pseudo-likelihood.
+
+**MRP and MRPW (M2).** Country and regional percentages by multilevel regression and post-stratification: unweighted MRP, weighted MRP, and MRPW (Gelman, Si, West and Gabry), which models the outcome given the log weight $v_i$ jointly with a model for the weights,
+$v_i\sim\mathcal N(g_{s(i)}+\eta^{(v)}_{h(i)}+\gamma_{\text{age}}a_i,\ \sigma_{v,s(i)})$, and integrates over the population distribution of $v$ in each post-stratification cell.
+
+**The cascade as ordered levels (M3).** Each survivor has one level $Y_i\in\{0,1,2,3\}$ = told no one, told only, informal help, formal help. Three ordinal forms, each with *common* effects ($\boldsymbol\beta$) or *step-specific* effects ($\boldsymbol\beta_k$):
+
+| Model | Equation | Question it answers |
+|---|---|---|
+| Cumulative (proportional odds) | $\mathrm{logit}\Pr(Y_i\ge k)=\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta$ | reaching **at least** level $k$ |
+| Sequential (stopping / continuation ratio) | $\mathrm{logit}\Pr(Y_i\ge k\mid Y_i\ge k-1)=\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta_k$ | taking step $k$, **given** step $k-1$ was reached |
+| Adjacent category (partial credit) | $\mathrm{logit}\Pr(Y_i=k\mid Y_i\in\{k-1,k\})=\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta_k$ | being at level $k$ rather than $k-1$ |
+
+The sequential likelihood factorises into one Bernoulli term per step a woman was at risk of, so it is fitted as a logistic regression on expanded rows (a woman who told someone but sought no help contributes $y=1$ at step 1 and $y=0$ at step 2, and nothing at step 3):
+
+$$\Pr(Y_i=k)=\prod_{m=1}^{k}\pi_{im}\,(1-\pi_{i,k+1})^{\mathbb 1[k<3]},\qquad \pi_{ik}=\mathrm{logit}^{-1}(\alpha_k+\mathbf x_i^{\top}\boldsymbol\beta_k)$$
+
+**Multilevel step model (MB, Plan 49a).** The sequential model with country-varying step intercepts and step-specific slopes, plus survey and PSU intercepts:
+
+$$\mathrm{logit}\Pr(y_{ik}=1)=\bar a_k+\sigma_c\,\xi_{k,c(i)}+\sigma_s\,\zeta_{k,s(i)}+\sigma_h\,u_{h(i)}+\sum_j\big(b_{kj}+t_{kj}\,z_{k,c(i),j}\big)x_{ij}$$
+
+$$\bar a_k\sim\mathcal N(-0.85,1.5),\quad b_{kj}\sim\mathcal N(0,1),\quad t_{kj}\sim\text{Half-Normal}(0.5),\quad \sigma_c,\sigma_s,\sigma_h\sim\text{Exp}(1),\quad \xi,\zeta,u,z\sim\mathcal N(0,1)$$
+
+$\exp(b_{kj})$ is the pooled odds ratio of factor $j$ at step $k$ and $t_{kj}$ its between-country SD. Code: [`onestage/96_seq_data.R`](onestage/96_seq_data.R) (expanded rows), [`onestage/m_seq_mb.stan`](onestage/m_seq_mb.stan), [`onestage/98b_stan_mb.R`](onestage/98b_stan_mb.R); M1 in [`onestage/m1_onestage.stan`](onestage/m1_onestage.stan) and [`onestage/91_m1_onestage.R`](onestage/91_m1_onestage.R); MRPW in [`onestage/m2_mrpw.stan`](onestage/m2_mrpw.stan); M3 (brms) in [`onestage/93_m3_ordinal.R`](onestage/93_m3_ordinal.R). A worked explanation is in [`methods_walkthrough/step_models.qmd`](methods_walkthrough/step_models.qmd).
+
 ## 5. Results
 
 ### 5.1 The disclosure cascade (DHS, young women 15–24 years)
@@ -347,6 +380,50 @@ Southern Africa has no repeated surveys, so its trend is not estimated.
 
 <p align="center"><img src="docs/figures/figS_ppc.png" width="700" alt="Posterior predictive checks"></p>
 
+### 5.7 One-stage and cascade-step models (Plans 49–49b)
+
+**One-stage reproduces two-stage.** 16 of 18 pooled log odds ratios from the one-stage model M1a are within 0.10 of the two-stage estimates (27 countries, 50,080 women; seeking any help) M1a sampling: R̂ ≤ 1.007, 30 divergent transitions. Adding the survey weight as a covariate (M1c) moved no log odds ratio by more than 0.01: the weights carry little information beyond the design terms. MRP and MRPW percentages for all countries were within 0.3 percentage points of the design-based estimates for telling, seeking any help and formal help.
+
+| Factor (sought any help) | Two-stage OR (95% CrI) | One-stage M1a OR (95% CrI) | Δ log OR |
+|---|---|---|---|
+| Physical and sexual violence (vs physical only) | 1.91 (1.32–2.72) | 1.91 (1.27–2.73) | -0.00 |
+| Formerly in union | 1.66 (1.13–2.28) | 1.81 (1.26–2.38) | +0.09 |
+| Currently working | 1.19 (0.99–1.44) | 1.16 (1.02–1.34) | -0.02 |
+| Partner and non-partner perpetrators | 1.13 (0.85–1.49) | 1.27 (0.91–1.80) | +0.12 |
+| Never in union | 0.89 (0.69–1.14) | 0.99 (0.78–1.24) | +0.10 |
+| Secondary or higher education | 1.12 (0.82–1.55) | 1.14 (0.92–1.40) | +0.02 |
+| Urban residence | 1.11 (0.78–1.61) | 1.07 (0.88–1.36) | -0.04 |
+| Household wealth (per quintile) | 0.99 (0.86–1.11) | 0.98 (0.90–1.12) | -0.00 |
+
+**Which ordinal form fits (PSIS-LOO; higher is better, difference from the best model).**
+
+| Model | ELPD difference | SE |
+|---|---|---|
+| Sequential, step-specific effects | 0.0 | 0.0 |
+| Adjacent category (partial credit), step-specific effects | -9.8 | 5.1 |
+| Adjacent category (partial credit), common effects | -212.6 | 21.8 |
+| Sequential, common effects | -234.7 | 23.3 |
+| Cumulative (proportional odds), common effects | -748.6 | 38.8 |
+
+A single odds ratio per factor across the cascade is rejected (common-effect models lose by 213–749). Sequential and adjacent-category models tie once effects are step-specific (-9.8, SE 5.1); the sequential form is used because it matches the process. A cumulative model with survey-specific thresholds is indistinguishable from partial credit (Δ -0.3, SE 6.4; Plan 49b).
+
+**Where each factor acts (multilevel step model MB; odds ratio for taking each step, 95% CrI).**
+
+| Factor | Step 1: told anyone | Step 2: sought help, given told | Step 3: formal help, given sought |
+|---|---|---|---|
+| Physical and sexual violence (vs physical only) | 1.80 (1.63–2.00) | 1.46 (1.32–1.62) | 1.99 (1.58–2.57) |
+| Formerly in union (vs currently) | 1.93 (1.66–2.23) | 1.32 (1.10–1.61) | 1.81 (1.40–2.38) |
+| Non-partner perpetrator only (vs partner) | 1.13 (0.96–1.31) | 0.86 (0.75–0.99) | 2.13 (1.68–2.72) |
+| Partner and non-partner perpetrators | 1.35 (1.25–1.45) | 0.97 (0.83–1.14) | 1.42 (1.14–1.76) |
+| Urban residence (vs rural) | 1.06 (1.00–1.14) | 0.98 (0.89–1.07) | 1.47 (1.17–1.84) |
+| Currently working | 1.10 (1.03–1.16) | 1.15 (1.07–1.25) | 0.94 (0.80–1.10) |
+| Interview fully private | 1.00 (0.90–1.10) | 1.26 (1.09–1.47) | 0.79 (0.57–1.09) |
+| Justifies wife-beating | 1.00 (0.92–1.08) | 1.04 (0.95–1.13) | 0.78 (0.65–0.92) |
+| Secondary or higher education (vs none) | 1.17 (1.07–1.28) | 1.06 (0.91–1.23) | 1.31 (0.99–1.78) |
+| Household wealth (per quintile) | 1.01 (0.99–1.03) | 0.97 (0.94–1.01) | 1.00 (0.93–1.07) |
+
+Both types of violence and being formerly in union raise every step. Urban residence matters only at the formal step, and a non-partner perpetrator raises formal help but slightly lowers seeking help once told. Computation: R̂ ≤ 1.012, bulk ESS ≥ 270, 0 divergent transitions.
+
 ## 6. Repository structure and how to reproduce
 
 | Folder | Scripts | Purpose |
@@ -361,6 +438,9 @@ Southern Africa has no repeated surveys, so its trend is not estimated.
 | `figures/` | `61b`, `61c`, `61d`, `61e` | figures |
 | `manuscript/` | `71_build_latex_manuscript.py`, `manuscript_appendix.py`, `72_verify_manuscript_numbers.py` | manuscript, appendix, independent number check |
 | `methods_walkthrough/` | `76_step_by_step_guide_codes_weights.Rmd`, `75_disclosure_walkthrough_brms.Rmd` | teaching versions: survey codes and weights; the full analysis in tidyverse + brms |
+| `onestage/` | `90_prep.R`, `91_m1_onestage.R`, `92_m2_mrpw.R`, `93_m3_ordinal.R`, `94_design_based.R`, `95_compare.R`, `96_seq_data.R`, `98b_stan_mb.R`, `99_export_readme_tables.R` and the `.stan` programs | one-stage, MRP/MRPW and cascade-step models (Plans 49–49b) |
+| `review/` | `88b_country_pages_violence_reporting.R` | one page per country: survey-level violence and reporting rates by year, coloured by DHS questionnaire phase (4–6 vs 7–9) |
+| `methods_walkthrough/` | `methods_core.qmd`, `step_models.qmd` | worked notes: the core two-stage analysis in Stan, and the step models |
 
 Scripts are run from the project folder, with all scripts placed in its `analysis/` folder (the repository groups them by step), the DHS files in `data/raw/dhs_ir/` and two environment variables: `RR` (project folder) and `FIRTH` (path to `firth_helper.R`), e.g. `export RR=$PWD FIRTH=$PWD/analysis/firth_helper.R P33_SCOPE=youth AGE_CONT=1`. VACS files are read from `~/Documents/OMS VACS Climate Violence`.
 
@@ -411,6 +491,12 @@ The documents will be released with the paper; the time stamps and hashes below 
 | 2026-11-05 12:42 | `ca455b483f92a1c6` | CORRECTION 5 post-hoc: spline trend sensitivity (before running) |
 | 2026-11-06 08:40 | `5c3a95eb8735d907` | CORRECTION 5 post-hoc 4: reporting changes and SDG 16.3.1 proxy (before running) |
 | 2026-11-06 10:05 | `835b898c206c7e28` | CORRECTION 5 post-hoc 5: population-weighted trend curves as headline (before final run) |
+| 2026-11-16 10:35 | `6bb58287f8e57536` | Plan 49: one-stage hierarchical, MRPW, ordinal/partial credit models (before running) |
+| 2026-11-17 13:15 | `1bfda45c04c26f1b` | Plan 49 results written |
+| 2026-11-18 11:47 | `b3533b963b710030` | Plan 49 deviations log (iteration refit, R-hat results) |
+| 2026-11-18 11:47 | `c2a997560ce00c1a` | Plan 49a: multilevel sequential step model in ulam + convergence refits (before running) |
+| 2026-11-18 14:21 | `99eae88580741d02` | Plan 49 deviations log: Plan 49a computation notes |
+| 2026-11-21 11:40 | `f1e36d679b0d2a1d` | Plan 49b: weighted pseudo-likelihood M1w + cumulative with survey thresholds, hashed 2026-11-21 11:40 before fitting |
 
 ## 8. Software
 
