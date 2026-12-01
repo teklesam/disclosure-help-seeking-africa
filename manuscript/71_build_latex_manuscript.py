@@ -869,6 +869,8 @@ The authors conceived and designed the study, pre-registered the analyses and ma
 \bibitem{zou2004} Zou G. A modified Poisson regression approach to prospective studies with binary data. \textit{Am J Epidemiol} 2004; \textbf{159}: 702--06.
 \bibitem{bates2015} Bates D, M\"achler M, Bolker B, Walker S. Fitting linear mixed-effects models using lme4. \textit{J Stat Softw} 2015; \textbf{67}: 1--48.
 \bibitem{firth1993} Firth D. Bias reduction of maximum likelihood estimates. \textit{Biometrika} 1993; \textbf{80}: 27--38.
+\bibitem{gelman1997mrp} Gelman A, Little TC. Poststratification into many categories using hierarchical logistic regression. \textit{Surv Methodol} 1997; \textbf{23}: 127--35.
+\bibitem{gelman2026mrpw} Gelman A, Si Y, West BT, Gabry J. MRPW: regression, poststratification, and small-area estimation with sampling weights. Working paper, 2026.
 \bibitem{fox1992} Fox J, Monette G. Generalized collinearity diagnostics. \textit{J Am Stat Assoc} 1992; \textbf{87}: 178--83.
 \bibitem{worldpop2025} WorldPop. Global2 age and sex structures, release R2025A. Southampton: University of Southampton, 2025.
 \bibitem{wpp2024} United Nations, Department of Economic and Social Affairs, Population Division. World Population Prospects 2024. New York: United Nations, 2024.
@@ -1042,6 +1044,59 @@ tex = tex[:_j] + r"""
 \caption{\textbf{Change in violence and change in help-seeking, countries with repeated surveys}\\
 Each point is one of the """ + str(len(C89)) + r""" countries with two or more DHS surveys: the change from its first to its last survey in the percentage of adolescent girls and young women aged 15--24 years in the domestic violence module who had ever experienced physical or sexual violence (horizontal), and in the percentage of survivors who sought any help (vertical), both in percentage points. Point size is proportional to the number of women analysed; weighted correlation """ + f"{corr89:.2f}" + r""". Survey-level random-effects meta-regression (random intercepts and slopes by country): the prevalence of violence fell (OR per decade """ + _o(vtrend) + r"""), and the trend in seeking any help was """ + _o(h0) + r""" per decade without and """ + _o(h1) + r""" with each survey's prevalence of violence (split into a country mean and a within-country deviation). These are survey-level associations, and prevalence is itself measured with error.}\label{fig:violhelp}
 \end{figure}""" + tex[_j:]
+for _a, _b in ([("\\noindent\\todo{(Violence against children", "Violence against children"), ("across the region.\n)}\n", "across the region.\n")] if _DMF.exists() else []):
+    assert tex.count(_a) == 1, "Diana c905e5f target not found: " + _a[:40]; tex = tex.replace(_a, _b)
+OS = R / "outputs/onestage"
+M0os = pd.read_csv(V3 / "A3_pooled_numpyro.csv"); M0os = M0os[(M0os.source == "DHS") & (M0os.model == "main") & (M0os.outcome == "sought_any")].set_index("term")
+M1os = {m: pd.read_csv(OS / f"{m}_pooled.csv").set_index("term") for m in ["M1a", "M1b"]}
+M2os = pd.read_csv(OS / "compare_M2_ssa.csv")
+_ci = lambda r, a="OR", l="OR_lo", h="OR_hi": f"{r[a]:.2f} ({r[l]:.2f}--{r[h]:.2f})"
+OSROWS = [("maritalformer", "Formerly in union"), ("vtypeboth", "Physical and sexual violence"), ("perpboth", "Partner and non-partner"),
+          ("working", "Working"), ("educsecondary+", "Secondary education or higher"), ("urban", "Urban residence"), ("wealthq", "Wealth quintile (per quintile)"), ("recent", "Violence in the past 12 months")]
+_rowsA = "\n".join(f"{lab} & {_ci(M0os.loc[t])} & {_ci(M1os['M1a'].loc[t])} & {_ci(M1os['M1b'].loc[t])}\\\\" for t, lab in OSROWS)
+_p = lambda o, m: M2os[(M2os.outcome == o) & (M2os["mode"] == m)].iloc[0]
+_rowsB = "\n".join(f"{lab} & {_p(o, 1).db:.1f} & " + " & ".join(f"{_p(o, m).est:.1f} ({_p(o, m).lo:.1f}--{_p(o, m).hi:.1f})" for m in (1, 2, 3)) + r"\\"
+                   for o, lab in [("told", "Told anyone"), ("sought_any", "Sought any help"), ("formal", "Sought formal help")])
+put("onestage_formerunion", round(M1os["M1a"].loc["maritalformer"].OR, 2)); put("mrp_sought_ssa", round(_p("sought_any", 1).est, 1))
+ONESTAGE = [("L", r"one-stage models,\cite{bates2015} alternative priors,",
+             r"one-stage models (including a Bayesian one-stage model with country-varying effects),\cite{bates2015,burke2017} multilevel regression and poststratification of the percentages,\cite{gelman1997mrp,gelman2026mrpw} alternative priors,"),
+            ("L", r"as a mixed model with random slopes by country;\cite{bates2015}",
+             r"as a mixed model with random slopes by country;\cite{bates2015} a Bayesian one-stage logistic model with survey, stratum and primary sampling unit intercepts and country-varying effects nested in regions, fitted without weights; multilevel regression and poststratification (MRP) of the cascade percentages, unweighted, with weighted likelihood, and modelling the weights jointly with the outcome (MRPW; appendix table~\ref{tab:onestage});")]
+for kind, a, b in ONESTAGE:
+    assert tex.count(a) == 1, f"one-stage edit target found {tex.count(a)} times: {a[:60]}"; tex = tex.replace(a, b)
+_i = tex.index(r"\label{tab:robust}"); _j = tex.index(r"\end{table}", _i) + len(r"\end{table}")
+tex = tex[:_j] + r"""
+
+\begin{table}[!htbp]
+\centering
+\begin{threeparttable}
+\caption{\textbf{Two-stage and one-stage estimates, and design-based and model-based percentages}}
+\label{tab:onestage}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.4cm}ccc}
+\toprule
+\multicolumn{4}{l}{\textit{A. Odds ratios for seeking any help (main model)}}\\
+Factor & Two-stage (Table 2) & One-stage, """ + str(int(M1os["M1a"].countries.iloc[0])) + r""" countries & One-stage, """ + str(int(M1os["M1b"].countries.iloc[0])) + r""" countries\\
+\midrule
+""" + _rowsA + r"""
+\bottomrule
+\end{tabular}
+
+\vspace{6pt}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.2cm}cccc}
+\toprule
+\multicolumn{5}{l}{\textit{B. Percentage of survivors, sub-Saharan Africa (population-weighted)}}\\
+Outcome & Design-based & MRP & Weighted MRP & MRPW\\
+\midrule
+""" + _rowsB + r"""
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item A: odds ratios (95\% CrI). The one-stage model is a single Bayesian logistic regression of all women, with intercepts for survey, stratum and primary sampling unit, and each factor's effect varying by country within region with the same priors as the two-stage pooling; it uses no survey weights, because adding each woman's log weight as a predictor changed no odds ratio (OR for the log weight 1.02, 95\% CrI 0.91--1.13). The first column uses the """ + str(int(M1os["M1a"].countries.iloc[0])) + r""" countries of the two-stage analysis; the second adds Southern Africa as a fourth region and drops the minimum of 300 women and 30 events, which a one-stage model does not need. B: percentages (95\% CrI) from multilevel regression and poststratification,\cite{gelman1997mrp} with survey, stratum and primary sampling unit effects and age group, poststratified to survey $\times$ stratum $\times$ age cells estimated from the summed weights; weighted MRP raises each woman's likelihood to her normalised weight; MRPW models the log weights jointly with the outcome.\cite{gelman2026mrpw} Country estimates were weighted by the 2025 UN population of women aged 15--24 years. The design-based column combines a country's survey rounds by summed weights and so differs slightly from the cascade in the main text. In the MRPW models, two parameters of the weight model mixed slowly (R-hat up to 1.03); the percentages themselves converged (R-hat $\le$ 1.004).
+\end{tablenotes}
+\end{threeparttable}
+\end{table}""" + tex[_j:]
 tex = house_style(tex)
 # keep only cited references in the paper; uncited ones go to references_for_later.tex (they return automatically once cited again)
 _ba, _bb = tex.index("\\begin{thebibliography}"), tex.index("\\end{thebibliography}")

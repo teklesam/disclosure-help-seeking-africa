@@ -1,0 +1,896 @@
+---
+title: "Disclosure and help-seeking after violence: the core methods, from cleaned data to pooled estimates"
+subtitle: "Two-stage hierarchical analysis of 71 DHS surveys (33 sub-Saharan African countries). Working notes."
+author: "Samuel Tekle"
+date: "12 November 2026"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+    fig-width: 8
+    fig-height: 4.6
+bibliography: priors.bib
+execute:
+  warning: false
+  message: false
+---
+
+This document runs the core of the analysis end to end, from the cleaned women-level file to the pooled estimates in the paper. It has three parts:
+
+1. **Stage 1.** A survey-weighted logistic regression in each country, from which we extract log odds ratios and their standard errors.
+2. **Stage 2.** Bayesian hierarchical pooling of those log odds ratios, with countries nested in UN regions.
+3. **Pooling proportions.** The same hierarchical idea applied to the *percentage* of survivors who disclosed or sought help, first as levels and then as trends.
+
+Every step reproduces a number published in the manuscript, which is checked at the end of each section. The Stan models are shown in full.
+
+```{r setup}
+# packages
+suppressPackageStartupMessages({
+  library(data.table)                                    # data handling
+  library(survey)                                        # survey-weighted proportions and CIs
+  library(fixest)                                        # logistic regression with fixed effects and clustered SEs
+  library(cmdstanr)                                      # Stan
+  library(posterior)                                     # posterior draws
+  library(ggplot2)                                       # plots
+  library(knitr)                                         # tables
+})
+RR <- Sys.getenv("RR")                                   # root folder of the analysis run (Run B), set in env.sh
+source(Sys.getenv("FIRTH"))                              # replaces fixest::feglm: separated models refitted with Firth's penalised likelihood
+register_knitr_engine(override = FALSE)                  # lets the ```{cmdstan} chunks below compile Stan models
+options(
+  survey.lonely.psu = "adjust",                          # strata with a single PSU: conservative adjustment
+  mc.cores = 4                                           # 4 cores for Stan
+)
+set.seed(20261023)                                       # same seed as the paper
+```
+
+# Data: one row per woman
+
+The cleaned file holds every woman selected for the DHS domestic violence module, from 71 surveys. We keep adolescent girls and young women aged 15–24 years who reported physical or sexual violence and answered the help-seeking question. The rules match the paper exactly:
+
+- **Told anyone:** kept only in surveys where telling could be distinguished from seeking help (at least 1% of women differ between the two); elsewhere it is set to missing.
+- **Senegal 2019 (SN_2019_8B):** dropped; only one woman answered the help-seeking question in that survey.
+
+```{r data}
+# UN region of each country (the paper's four sub-Saharan regions)
+REG <- c(
+  BF = "West", BJ = "West", CI = "West", GH = "West", GM = "West", GN = "West", LB = "West",
+  ML = "West", MR = "West", NG = "West", SL = "West", SN = "West", TG = "West", NI = "West",
+  ST = "Central", AO = "Central", CD = "Central", CM = "Central", GA = "Central", TD = "Central",
+  BU = "East", ET = "East", KE = "East", KM = "East", MD = "East", MW = "East",
+  MZ = "East", RW = "East", TZ = "East", UG = "East", ZM = "East", ZW = "East",
+  LS = "Southern", NM = "Southern", SZ = "Southern", ZA = "Southern"
+)
+# the cleaned women-level file: one row per woman in the violence module
+W <- rbind(
+  fread(file.path(RR, "data/derived/women_disclosure.csv.gz")),           # discovery countries
+  fread(file.path(RR, "data/derived/women_disclosure_heldout.csv.gz")),   # held-out countries
+  fill = TRUE                                                             # same columns; fill any gaps
+)
+# the analysis sample
+D <- W[
+  !is.na(sought_any) &                                   # answered the help-seeking question
+  vtype != "none" &                                      # reported physical or sexual violence (survivors only)
+  survey != "SN_2019_8B" &                               # Senegal 2019: help-seeking answered by only one woman, so dropped
+  v012 <= 24                                             # adolescent girls and young women aged 15-24
+]
+# Told anyone = sought help OR (no help sought but told someone: d128).
+# Surveys without d128 make "told" identical to "sought help", so it is set to missing there
+# (rule: < 1% of women differ). Told-anyone results: 62 surveys, 47,862 women.
+D[,
+  told_inf := mean(told != sought_any, na.rm = TRUE) >= 0.01,   # TRUE if telling differs from seeking help for at least 1% of women
+  by = survey                                                   # ... checked survey by survey
+]
+D[told_inf == FALSE, told := NA]                         # surveys that cannot separate the two: told anyone set to missing
+# variables used in the models
+D[, `:=`(
+  w = d005 / 1e6,                                        # domestic violence sampling weight (DHS stores it x 1,000,000)
+  clus = paste(survey, v001),                            # primary sampling unit, unique across surveys
+  region = REG[country],                                 # UN region
+  # Age centred at 20 (sample mean and median): same OR per year; intercept = a 20-year-old.
+  agegrp = v012 - 20,                                    # age in years, centred at 20
+  educ = factor(                                         # education level
+    fcase(v106 == 0, "none",
+          v106 == 1, "primary",
+          default = "secondary+"),
+    levels = c("none", "primary", "secondary+")
+  ),
+  wealthq = v190,                                        # household wealth quintile (1-5)
+  urban = as.integer(v025 == 1),                         # urban residence
+  marital = factor(                                      # marital status at interview
+    fcase(v501 %in% 1:2, "current",
+          v501 == 0, "never",
+          default = "former"),
+    levels = c("current", "former", "never")
+  ),
+  kids3 = as.integer(children >= 3),                     # three or more children
+  decisions2 = fifelse(                                  # takes part in household decisions
+    v501 %in% 1:2 & !is.na(decisions2),                  # ... asked only of women in a union
+    decisions2,
+    0
+  ),
+  vtype = factor(vtype, levels = c("physical", "sexual", "both")),       # type of violence
+  perp = factor(perp, levels = c("partner", "nonpartner", "both")),      # perpetrator
+  recent = fifelse(                                      # violence in the past 12 months
+    is.na(victim_12m),
+    NA_integer_,
+    as.integer(victim_12m)
+  ),
+  inj_na = as.integer(is.na(injury)),                    # injury not recorded (kept with a missing-indicator term)
+  injury = fifelse(is.na(injury), 0, injury)             # injury from partner violence (0 where missing)
+)]
+# Survey date = mean interview date (v008: months since 1900), in decimal years; used as t = (year - 2015)/10.
+# Survey-level, not each woman's date: the trend unit is the survey, and interview month within a survey
+# mostly reflects fieldwork location. Ethiopian calendar corrected (+92 months) in the cleaned file.
+D[,
+  year := 1900 + mean(v008, na.rm = TRUE) / 12,          # survey year: mean interview date, decimal years
+  by = survey
+]
+# a summary of the analysis sample
+kable(data.table(
+  `young women with violence` = format(nrow(D), big.mark = ","),
+  surveys = uniqueN(D$survey),
+  countries = uniqueN(D$country),
+  `told anyone (raw %)` = round(100 * mean(D$told, na.rm = TRUE), 1),
+  `sought any help (raw %)` = round(100 * mean(D$sought_any), 1),
+  `sought formal help (raw %)` = round(100 * mean(D$formal, na.rm = TRUE), 1)
+))
+stopifnot(nrow(D) == 55081)                              # stop if the sample differs from the paper's n
+```
+
+The three outcomes are **nested**: formal help implies seeking help, and seeking help implies telling someone. Each is analysed among *all* survivors, so an odds ratio compares the odds of reaching **at least** that step of the cascade, not of moving on from the previous step.
+
+```{r nested}
+# Nested outcomes: formal help => sought help => told someone (both counts below must be 0).
+# Each model uses ALL survivors, so an OR is for reaching AT LEAST that step,
+# not for moving on from the previous step (that would be a continuation-ratio model).
+c(
+  `formal but not sought` = D[formal == 1 & sought_any == 0, .N],   # sought formal help without seeking any help
+  `sought but not told` = D[sought_any == 1 & told == 0, .N]        # sought help without telling anyone
+)
+```
+
+# Stage 1: a survey-weighted logistic regression in each country
+
+Countries differ in questionnaires, sampling and services, so women from different countries are never mixed in one regression. For country $c$, woman $i$ and survey round $s$:
+
+$$\operatorname{logit}\Pr(Y_{ics}=1)=\alpha_s+\boldsymbol\beta_c^{\top}\mathbf x_{ics}$$
+
+- **Estimation:** a weighted pseudo-likelihood using the domestic-violence weight (d005).
+- **Survey rounds:** a separate intercept $\alpha_s$ for each round (survey fixed effects).
+- **Standard errors:** clustered by primary sampling unit.
+- **Inclusion rule:** a country enters only with at least 300 women and 30 events.
+- **Separation:** where a predictor perfectly separates the outcome (an absolute log odds ratio above 5, a standard error of 5 or more, or no convergence), the model is refitted with Firth's penalised likelihood (`feglm` is masked by the helper sourced above).
+
+There are two models: the **main model** (all survivors) and the **partner model** (survivors of partner violence, adding injury, severity, partner alcohol use and controlling behaviour).
+
+```{r stage1-one-country}
+# RHS = right-hand side of the model formula (the predictors), kept as text for fit_country()
+# RHS_M: main model, all survivors
+RHS_M <- paste(
+  "agegrp", "educ", "wealthq", "urban", "marital", "working", "kids3",
+  "media", "decisions2", "justify", "vtype", "perp", "recent", "private",
+  sep = " + "
+)
+# RHS_P: partner model, partner-violence survivors = RHS_M + factors asked only about partners
+RHS_P <- paste(
+  RHS_M,
+  "severe", "injury", "inj_na", "alcohol", "controlling3",
+  sep = " + "
+)
+# one survey-weighted logistic regression for one country
+fit_country <- function(d, y, rhs) {
+  d <- d[!is.na(get(y))]                                 # women with the outcome recorded
+  if (nrow(d) < 300 || sum(d[[y]]) < 30) return(NULL)    # inclusion rule: at least 300 women and 30 events
+  m <- tryCatch(
+    feglm(
+      as.formula(paste(y, "~", rhs, "| survey")),        # outcome ~ predictors, separate intercept per survey round
+      data = d,
+      family = binomial("logit"),                        # logistic regression
+      weights = ~w,                                      # survey weights
+      cluster = ~clus,                                   # standard errors clustered by PSU
+      notes = FALSE,
+      warn = FALSE
+    ),
+    error = function(e) NULL                             # a model that cannot be fitted is skipped
+  )
+  if (is.null(m)) return(NULL)
+  b <- coef(m)                                           # log odds ratios
+  s <- se(m)                                             # cluster-robust standard errors
+  ok <- is.finite(s) & s < 5                             # drop terms that could not be estimated
+  data.table(
+    term = names(b)[ok],
+    est = b[ok],
+    se = s[ok],
+    n = nobs(m),                                         # women in the model
+    events = sum(d[[y]])                                 # women who sought help
+  )
+}
+# one country in full: Nigeria (4 rounds), partner model, sought any help
+ng <- fit_country(
+  d = D[country == "NG" & perp %in% c("partner", "both")],
+  y = "sought_any",
+  rhs = RHS_P
+)
+ng_show <- ng[term %in% c("injury", "severe", "alcohol", "controlling3", "educsecondary+", "wealthq")]
+ng_show[, `:=`(
+  OR = exp(est),                                         # odds ratio
+  lo = exp(est - 1.96 * se),                             # 95% CI, lower
+  hi = exp(est + 1.96 * se)                              # 95% CI, upper
+)]
+kable(
+  ng_show,
+  digits = 3,
+  caption = "Nigeria, partner model: log odds ratio, cluster-robust SE and OR (95% CI)"
+)
+```
+
+Now every country, both models:
+
+```{r stage1-all}
+# every country, both models
+CE <- rbindlist(
+  lapply(sort(unique(D$country)), function(k) {          # loop over the 33 countries
+    dk <- D[country == k]                                # this country's survivors
+    m1 <- fit_country(                                   # main model
+      d = dk,
+      y = "sought_any",
+      rhs = RHS_M
+    )
+    m2 <- fit_country(                                   # partner model
+      d = dk[perp %in% c("partner", "both")],
+      y = "sought_any",
+      rhs = RHS_P
+    )
+    out <- rbindlist(
+      list(
+        if (!is.null(m1)) m1[, model := "main"],
+        if (!is.null(m2)) m2[, model := "partner"]
+      ),
+      fill = TRUE
+    )
+    if (nrow(out)) out[, country := k]                   # label with the country
+    out
+  }),
+  fill = TRUE
+)[!is.na(term)]
+CE[, region := REG[country]]                             # add the region
+kable(CE[, .(countries = uniqueN(country)), by = model]) # how many countries met the inclusion rule
+# check against the paper's stored stage-1 estimates
+A2 <- fread(file.path(RR, "outputs/tables/P33_youth_v3/A2_country_estimates.csv"))[
+  source == "DHS" & outcome == "sought_any"
+]
+chk <- merge(
+  CE,
+  A2[, .(model, country, term, est_paper = est, se_paper = se)],
+  by = c("model", "country", "term")                     # match term by term
+)
+cat(sprintf(
+  "%d country-term estimates compared with the paper; max |difference| in log OR = %.2g, in SE = %.2g\n",
+  nrow(chk),
+  max(abs(chk$est - chk$est_paper)),
+  max(abs(chk$se - chk$se_paper))
+))
+```
+
+# Stage 2: hierarchical pooling of the odds ratios
+
+Each country contributes its estimate $\hat\beta_{c}$ and standard error $\widehat{se}_c$ for one factor. Countries sit in regions $r(c)$:
+
+$$\hat\beta_{c}\sim\mathrm N(\theta_c,\widehat{se}_c^{\,2}),\qquad \theta_c=\mu_{r(c)}+\tau z_c,\qquad \mu_r=\mu+\omega u_r,\qquad z_c,u_r\sim\mathrm N(0,1)$$
+
+$$\mu\sim\mathrm N(0,1),\qquad \tau,\ \omega\sim\text{Half-Normal}(0.5)$$
+
+- **$\mu$:** the overall (all-region) log odds ratio.
+- **$\mu_r$:** the regional log odds ratios.
+- **$\tau$:** how much countries differ within a region.
+- **$\omega$:** how much regions differ.
+
+The prediction interval for a **new country** draws a new region and a new country: $\mu+\omega u_{\text{new}}+\tau z_{\text{new}}$. A non-centred parameterisation and a high target acceptance rate avoid divergences in the funnel when $\omega$ is small.
+
+## The priors, read on the odds-ratio scale
+
+| Prior | What it implies | Source |
+|---|---|---|
+| $\mu\sim\mathrm N(0,1)$ | Pooled OR 95% within 0.14–7.1, centred on no effect | Weakly informative [@gelman2017; @gelman2020] |
+| $\tau,\omega\sim\text{Half-Normal}(0.5)$ | Mode at 0 (full pooling); countries 95% within ×/÷2.7 of the mean at $\tau=0.5$; $\Pr(\tau>1)=5\%$ | Recommended for log-ORs [@rover2021]; categories from @spiegelhalter2004; avoids inverse-gamma [@gelman2006] |
+| New country, $\mu+\omega u+\tau z$ | OR 95% within 0.09–11 | Prior predictive |
+
+```{r prior-build}
+#| fig-height: 3.4
+#| fig-width: 10
+#| fig-cap: "Stage-2 priors on the odds-ratio scale. A, C: shading = 95% prior mass; C simulated from all three priors. B: heterogeneity categories for log-ORs (Spiegelhalter et al. 2004), with prior probabilities as in Röver et al. 2021, Table 3."
+library(patchwork)                                       # combine panels
+OR_BRK <- c(0.1, 0.25, 0.5, 1, 2, 4, 10)                 # odds-ratio ticks on a log axis
+# A: pooled effect mu ~ N(0, 1)
+pA <- ggplot(data.frame(x = c(-3.5, 3.5)), aes(x)) +
+  stat_function(
+    fun = dnorm,
+    geom = "area",
+    xlim = c(-1.96, 1.96),
+    fill = "#0072B2",
+    alpha = 0.25
+  ) +
+  stat_function(fun = dnorm, linewidth = 0.8) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  scale_x_continuous(
+    breaks = log(OR_BRK),
+    labels = OR_BRK
+  ) +
+  labs(
+    title = "A. Pooled effect: μ ~ N(0, 1)",
+    subtitle = "95% between OR 0.14 and 7.1",
+    x = "Pooled odds ratio (log scale; dashed = no effect)",
+    y = "Prior density"
+  )
+# B: spread tau, omega ~ Half-Normal(0.5), banded by heterogeneity level
+hn <- function(t) 2 * dnorm(t, 0, 0.5)                   # half-normal density (t >= 0)
+band <- data.frame(
+  lo = c(0, 0.1, 0.5, 1),
+  hi = c(0.1, 0.5, 1, 1.6),
+  lab = c("small\n16%", "reasonable\n52%", "fairly high\n27%", "fairly\nextreme\n5%"),
+  col = c("grey70", "#009E73", "#E69F00", "#D55E00")
+)
+pB <- ggplot(data.frame(x = c(0, 1.6)), aes(x))
+for (i in 1:4) {
+  pB <- pB + stat_function(
+    fun = hn,
+    geom = "area",
+    xlim = c(band$lo[i], band$hi[i]),
+    fill = band$col[i],
+    alpha = 0.35
+  )
+}
+pB <- pB +
+  stat_function(fun = hn, linewidth = 0.8) +
+  annotate(
+    "text",
+    x = c(0.05, 0.3, 0.75, 1.3),
+    y = c(1.8, 0.6, 0.15, 0.35),
+    label = band$lab,
+    size = 3.2
+  ) +
+  scale_x_continuous(
+    breaks = c(0, 0.25, 0.5, 1, 1.5),
+    labels = function(t) sprintf("%.2g\n(×%.1f)", t, exp(1.96 * t))
+  ) +
+  expand_limits(y = 1.95) +                              # room for the 'small' label
+  labs(
+    title = "B. Spread: τ, ω ~ Half-Normal(0.5)",
+    subtitle = "Peak at 0 = one shared effect",
+    x = "τ (95% of countries within ×/÷ this fold)",
+    y = "Prior density"
+  )
+# C: implied OR for a new country, mu + omega*u + tau*z
+n_sim <- 1e6
+th_new <- withr::with_seed(1, {                          # own seed: leaves the paper's random stream untouched
+  rnorm(n_sim, 0, 1) +                                   # mu
+    abs(rnorm(n_sim, 0, 0.5)) * rnorm(n_sim) +           # omega * u
+    abs(rnorm(n_sim, 0, 0.5)) * rnorm(n_sim)             # tau * z
+})
+q95 <- quantile(th_new, c(0.025, 0.975))
+dC <- density(th_new, from = -4, to = 4)
+dC <- data.frame(x = dC$x, y = dC$y)
+pC <- ggplot(dC, aes(x, y)) +
+  geom_area(
+    data = subset(dC, x >= q95[1] & x <= q95[2]),
+    fill = "#CC79A7",
+    alpha = 0.3
+  ) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  scale_x_continuous(
+    breaks = log(OR_BRK),
+    labels = OR_BRK
+  ) +
+  labs(
+    title = "C. Combined: a new country",
+    subtitle = sprintf("95%% between OR %.2f and %.0f", exp(q95[1]), exp(q95[2])),
+    x = "Odds ratio in a new country (log scale)",
+    y = "Prior density"
+  )
+(pA | pB | pC) & theme_minimal(base_size = 10)
+```
+
+```{cmdstan, output.var = "mod_or"}
+data {
+  int<lower=1> N;                       // number of countries
+  int<lower=1> R;                       // number of regions
+  vector[N] est;                        // stage-1 log odds ratio of each country
+  vector<lower=0>[N] se;                // its standard error (treated as known)
+  array[N] int<lower=1, upper=R> reg;   // region of each country
+}
+parameters {
+  real mu;                              // overall log odds ratio
+  real<lower=0> omega;                  // spread between regions
+  real<lower=0> tau;                    // spread between countries within a region
+  vector[R] u;                          // standardised regional deviations
+  vector[N] z;                          // standardised country deviations
+}
+transformed parameters {
+  vector[R] mu_r = mu + omega * u;           // regional log odds ratios (non-centred)
+  vector[N] theta = mu_r[reg] + tau * z;     // true country log odds ratios (non-centred)
+}
+model {
+  mu ~ normal(0, 1);                    // weakly informative: odds ratios between about 0.14 and 7
+  omega ~ normal(0, 0.5);               // half-normal (omega >= 0): regions differ up to about 2.7-fold
+  tau ~ normal(0, 0.5);                 // half-normal: countries differ up to about 2.7-fold
+  u ~ std_normal();                     // regional deviations
+  z ~ std_normal();                     // country deviations
+  est ~ normal(theta, se);              // each observed estimate = true value + sampling error
+}
+generated quantities {
+  real new_country = mu                             // a new country in a new region:
+                     + omega * normal_rng(0, 1)     //   a new regional deviation
+                     + tau * normal_rng(0, 1);      //   a new country deviation
+}
+```
+
+```{r stage2}
+# pool one factor's country log odds ratios with the Stan model above
+pool <- function(m, t) {
+  d <- CE[model == m & term == t & region != "Southern"] # West, Central, East (Southern Africa is pooled separately in the paper)
+  regs <- sort(unique(d$region))                         # regions present
+  fit <- mod_or$sample(
+    data = list(
+      N = nrow(d),                                       # countries
+      R = length(regs),                                  # regions
+      est = d$est,                                       # country log odds ratios
+      se = d$se,                                         # their standard errors
+      reg = match(d$region, regs)                        # region index of each country
+    ),
+    chains = 4,                                          # as in the paper
+    iter_warmup = 2000,
+    iter_sampling = 2000,
+    adapt_delta = 0.995,                                 # small steps, to avoid divergences in the funnel
+    max_treedepth = 12,
+    seed = 20261023,
+    refresh = 0,
+    show_messages = FALSE
+  )
+  dr <- as_draws_df(fit$draws(c("mu", "mu_r", "tau", "omega", "theta", "new_country")))   # posterior draws
+  q <- function(x) exp(quantile(x, c(.5, .025, .975)))   # median and 95% interval, on the odds-ratio scale
+  list(
+    d = d, regs = regs, fit = fit, dr = dr,
+    row = data.table(
+      model = m,
+      term = t,
+      countries = nrow(d),
+      OR = q(dr$mu)[1],                                  # overall pooled odds ratio
+      OR_lo = q(dr$mu)[2],
+      OR_hi = q(dr$mu)[3],
+      PI_lo = q(dr$new_country)[2],                      # 95% prediction interval for a new country
+      PI_hi = q(dr$new_country)[3],
+      tau = median(dr$tau),                              # spread between countries
+      omega = median(dr$omega),                          # spread between regions
+      rhat_max = max(fit$summary(c("mu", "tau", "omega"))$rhat),
+      divergences = sum(fit$diagnostic_summary(quiet = TRUE)$num_divergent)
+    )
+  )
+}
+# the factors of Table 2 in the paper
+TERMS <- list(
+  c("partner", "injury"),
+  c("partner", "severe"),
+  c("main", "vtypeboth"),
+  c("main", "maritalformer"),
+  c("main", "educsecondary+"),
+  c("main", "wealthq")
+)
+P <- lapply(TERMS, function(x) pool(x[1], x[2]))         # fit the model once per factor
+PT <- rbindlist(lapply(P, `[[`, "row"))                  # collect the summaries
+kable(
+  PT,
+  digits = 2,
+  caption = "Pooled odds ratios (posterior median, 95% CrI) and 95% prediction interval for a new country"
+)
+```
+
+```{r stage2-check}
+# the paper's pooled odds ratios (same model, fitted in NumPyro)
+paper <- fread(file.path(RR, "outputs/tables/P33_youth_v3/A3_pooled_numpyro.csv"))[
+  source == "DHS" & outcome == "sought_any",
+  .(model, term, OR_paper = OR, lo_paper = OR_lo, hi_paper = OR_hi)
+]
+kable(
+  merge(PT[, .(model, term, OR, OR_lo, OR_hi)], paper, by = c("model", "term")),
+  digits = 2,
+  caption = "Stan (this document) vs NumPyro (paper): the same model and priors, different samplers"
+)
+```
+
+## What partial pooling does
+
+Each country's raw estimate is pulled towards its region by an amount that depends on its own precision. Noisy countries move a lot; precise countries hardly move.
+
+```{r shrinkage, fig.height = 5.5}
+p1 <- P[[1]]                                             # the injury model
+th <- p1$dr[, grep("^theta", names(p1$dr))]              # draws of each country's partially pooled log odds ratio
+S <- data.table(
+  country = p1$d$country,
+  region = p1$d$region,
+  raw = exp(p1$d$est),                                   # each country's own estimate
+  raw_lo = exp(p1$d$est - 1.96 * p1$d$se),
+  raw_hi = exp(p1$d$est + 1.96 * p1$d$se),
+  pooled = exp(apply(th, 2, median)),                    # after partial pooling
+  pl_lo = exp(apply(th, 2, quantile, .025)),
+  pl_hi = exp(apply(th, 2, quantile, .975))
+)
+S[, country := factor(country, levels = S[order(region, raw)]$country)]   # order countries within region
+ggplot(S) +
+  geom_vline(                                            # 1 = no difference
+    xintercept = 1,
+    linetype = "22",
+    colour = "grey50"
+  ) +
+  geom_pointrange(                                       # own estimate, grey
+    aes(raw, country, xmin = raw_lo, xmax = raw_hi),
+    colour = "grey60",
+    size = 0.25,
+    position = position_nudge(y = 0.18)
+  ) +
+  geom_pointrange(                                       # partially pooled estimate, coloured by region
+    aes(pooled, country, xmin = pl_lo, xmax = pl_hi, colour = region),
+    size = 0.25,
+    position = position_nudge(y = -0.18)
+  ) +
+  scale_x_log10() +                                      # odds ratios on a log scale
+  facet_grid(
+    region ~ .,                                          # one panel per region
+    scales = "free_y",
+    space = "free_y"
+  ) +
+  labs(
+    x = "Odds ratio for seeking any help, injury vs no injury (log scale)",
+    y = NULL,
+    subtitle = "Grey: each country's own estimate (95% CI). Colour: partially pooled country estimate (95% CrI)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none")
+```
+
+# Hierarchical pooling of the proportions
+
+The same idea applies to the percentage of survivors who told anyone, sought any help or sought formal help.
+
+## Step 1: design-based estimates
+
+For each country (all rounds pooled), we take the survey-weighted proportion with a logit-method 95% CI and clustering by primary sampling unit. Its standard error on the logit scale becomes the "known" sampling error in the hierarchical model.
+
+```{r prop-design}
+qs <- function(p) qlogis(pmin(pmax(p, 1e-4), 1 - 1e-4)) # logit, kept finite at 0 or 1
+# survey-weighted proportion of outcome y, by country or by survey
+design_est <- function(by_var, y) {
+  d <- D[!is.na(get(y))]                                 # women with the outcome recorded
+  des <- svydesign(                                      # the survey design
+    ids = ~clus,                                         # PSU clusters
+    weights = ~w,                                        # sampling weights
+    data = d,
+    nest = TRUE
+  )
+  r <- as.data.table(svyby(
+    as.formula(paste0("~", y)),                          # the outcome
+    as.formula(paste0("~", by_var)),                     # by country or by survey
+    des,
+    svyciprop,                                           # proportion ...
+    method = "logit",                                    # ... with a logit-method 95% CI
+    vartype = "ci",
+    na.rm = TRUE
+  ))
+  setnames(r, c(by_var, "p", "lo", "hi"))
+  r[, `:=`(
+    outcome = y,
+    logit = qs(p),                                       # logit of the proportion
+    se = (qs(hi) - qs(lo)) / (2 * 1.959964)              # its standard error, recovered from the CI
+  )]
+  merge(
+    r,
+    d[, .(n = .N, events = sum(get(y))), by = by_var],   # number of women and events
+    by = by_var
+  )
+}
+PC <- rbindlist(lapply(                                  # all rounds of a country pooled
+  c("told", "sought_any", "formal"),
+  function(y) design_est("country", y)
+))
+PC[, region := REG[country]]
+kable(head(
+  PC[outcome == "sought_any"][order(p)][, .(
+    country,
+    region,
+    n,
+    `sought any help %` = round(100 * p, 1),
+    lo = round(100 * lo, 1),
+    hi = round(100 * hi, 1)
+  )],
+  8
+))
+```
+
+## Step 2: hierarchical model for the proportions
+
+$$\operatorname{logit}\hat p_c\sim\mathrm N(\theta_c,\widehat{se}_c^{\,2}),\qquad \theta_c=\mu_{r(c)}+\tau z_c,\qquad \mu_r=\mu+\omega u_r$$
+
+$$\mu\sim\mathrm N(\operatorname{logit}a_0,\,1.5),\qquad \tau,\ \omega\sim\text{Half-Normal}(1),\qquad a_0=0.3\ \text{(0.03 for formal help)}$$
+
+Priors: SD 1.5 on the logit is close to flat on the percentage scale (a uniform proportion has logit SD 1.81); the wider Half-Normal(1) allows levels to differ more between countries than associations do [@rover2021].
+
+The model gives three summaries:
+
+- **Typical country**, $\operatorname{expit}(\mu)$: the centre of the spread of countries, with every country weighted equally.
+- **Prediction interval for a new country**, $\operatorname{expit}(\mu+\omega u_{\text{new}}+\tau z_{\text{new}})$.
+- **Population-weighted percentage**, $\sum_c w_c\operatorname{expit}(\theta_c)$, with $w_c$ the country's share of women aged 15–24 (UN WPP 2024, 2025). This is a post-stratification of the partially pooled country estimates to the population of adolescent girls and young women.
+
+```{cmdstan, output.var = "mod_prop"}
+data {
+  int<lower=1> N;                       // number of countries
+  int<lower=1> R;                       // number of regions
+  vector[N] y;                          // logit of the design-based proportion
+  vector<lower=0>[N] se;                // its design-based standard error
+  array[N] int<lower=1, upper=R> reg;   // region of each country
+  real a0;                              // prior centre on the logit scale
+  vector<lower=0>[N] w;                 // population weights (sum to 1)
+}
+parameters {
+  real mu;                              // logit of the typical-country proportion
+  real<lower=0> omega;                  // spread between regions
+  real<lower=0> tau;                    // spread between countries within a region
+  vector[R] u;                          // standardised regional deviations
+  vector[N] z;                          // standardised country deviations
+}
+transformed parameters {
+  vector[R] mu_r = mu + omega * u;           // regional logits
+  vector[N] theta = mu_r[reg] + tau * z;     // partially pooled country logits
+}
+model {
+  mu ~ normal(a0, 1.5);                 // weakly informative around 30% (3% for formal help)
+  omega ~ normal(0, 1);                 // half-normal
+  tau ~ normal(0, 1);                   // half-normal
+  u ~ std_normal();
+  z ~ std_normal();
+  y ~ normal(theta, se);                // observed logit = true country logit + sampling error
+}
+generated quantities {
+  real typical = inv_logit(mu);                                                          // typical country: every country counts equally
+  real new_country = inv_logit(                                  // a new country: prediction interval
+    mu + omega * normal_rng(0, 1) + tau * normal_rng(0, 1)
+  );
+  real pop_weighted = dot_product(w, inv_logit(theta));                                  // post-stratified to the population of AGYW
+  vector[R] regional = inv_logit(mu_r);                                                  // typical country in each region
+}
+```
+
+```{r prop-fit}
+# DHS country code to ISO3
+POPS <- fread(file.path(RR, "outputs/tables/P38_review/P38_B9_population_by_survey.csv"))[
+  , .(iso3 = iso3[1]), by = country
+]
+# UN World Population Prospects 2024: women by age and year
+WPP <- fread(
+  path.expand("~/Documents/08 Data/other_datasets/WPP2024/WPP2024_PopulationByAge5GroupSex_Medium.csv.gz"),
+  select = c("ISO3_code", "Time", "AgeGrp", "PopFemale")
+)
+WPP25 <- WPP[                                            # women aged 15-24 in 2025
+  Time == 2025 & AgeGrp %in% c("15-19", "20-24"),
+  .(f1524 = sum(PopFemale)),
+  by = .(iso3 = ISO3_code)
+]
+# pool one outcome's country proportions with the Stan model above
+fit_prop <- function(o) {
+  d <- merge(                                            # country estimates with their populations
+    PC[outcome == o],
+    merge(POPS, WPP25, by = "iso3"),
+    by = "country"
+  )
+  regs <- sort(unique(d$region))
+  f <- mod_prop$sample(
+    data = list(
+      N = nrow(d),                                       # countries
+      R = length(regs),                                  # regions
+      y = d$logit,                                       # logit of each country's proportion
+      se = d$se,                                         # its standard error
+      reg = match(d$region, regs),                       # region index
+      a0 = qlogis(if (o == "formal") 0.03 else 0.3),     # prior centre: 30% (3% for formal help)
+      w = d$f1524 / sum(d$f1524)                         # population weights, summing to 1
+    ),
+    chains = 4,
+    iter_warmup = 2000,
+    iter_sampling = 2000,
+    adapt_delta = 0.995,
+    seed = 20261023,
+    refresh = 0,
+    show_messages = FALSE
+  )
+  dr <- as_draws_df(f$draws(c("typical", "new_country", "pop_weighted", "regional", "tau", "omega")))
+  q <- function(x) 100 * quantile(x, c(.5, .025, .975)) # median and 95% interval, in %
+  fmt <- function(x) do.call(sprintf, c("%.1f (%.1f-%.1f)", as.list(q(x))))
+  data.table(
+    outcome = o,
+    countries = nrow(d),
+    `typical country % (95% CrI)` = fmt(dr$typical),
+    `new country 95% PI` = sprintf("%.1f-%.1f", q(dr$new_country)[2], q(dr$new_country)[3]),
+    `population-weighted % (95% CrI)` = fmt(dr$pop_weighted),
+    tau = round(median(dr$tau), 2),
+    omega = round(median(dr$omega), 2),
+    divergences = sum(f$diagnostic_summary(quiet = TRUE)$num_divergent)
+  )
+}
+PP <- rbindlist(lapply(                                  # the three steps of the cascade
+  c("told", "sought_any", "formal"),
+  fit_prop
+))
+kable(PP)
+```
+
+```{r prop-check}
+# the paper's estimates
+B <- fread(file.path(RR, "outputs/tables/P33_youth_v3/A8_5_cascade_bayes.csv"))[scope == "All"]
+kable(
+  B,
+  digits = 1,
+  caption = "The paper's typical-country estimates (NumPyro), for comparison"
+)
+```
+
+::: {.callout-note}
+**Which percentage the paper reports.** The headline cascade in the paper (told 44·1%, sought any help 29·9%, formal 2·3%) is **design-based**: survey-weighted percentages with each country weighted by its population, computed directly and not modelled. The model-based population-weighted percentage above should be close to it. The typical-country percentage answers a different question: what happens in an ordinary country, every country counting equally.
+:::
+
+## Extension: pooling the proportions over time (the trend model)
+
+The trend model behind Figure 4 is the same model with a straight line per country on the logit scale. Its unit is now the **survey**, so repeated rounds identify the slopes:
+
+$$\operatorname{logit}\hat p_{cs}\sim\mathrm N(a_c+b_c t_{cs},\ \widehat{se}_{cs}^{\,2}+\sigma_e^2),\qquad a_c=A_{r(c)}+\sigma_a z^a_c,\quad b_c=B_{r(c)}+\sigma_b z^b_c$$
+
+$$A_r=A+\omega_a u^a_r,\qquad B_r=B+\omega_b u^b_r,\qquad t=(\text{year}-2015)/10$$
+
+Here $\sigma_e$ absorbs variation between a country's surveys beyond sampling error. The headline curve is the population-weighted average of the country curves, $\sum_c w_c(t)\operatorname{expit}(a_c+b_c t)$, with year-specific weights.
+
+```{cmdstan, output.var = "mod_trend"}
+data {
+  int<lower=1> S;                       // number of surveys
+  int<lower=1> C;                       // number of countries
+  int<lower=1> R;                       // number of regions
+  vector[S] y;                          // logit of each survey's design-based proportion
+  vector<lower=0>[S] se;                // its standard error
+  vector[S] t;                          // survey time, decades from 2015
+  array[S] int<lower=1, upper=C> cty;   // country of each survey
+  array[C] int<lower=1, upper=R> reg;   // region of each country
+  real a0;                              // prior centre for the intercept
+  int<lower=1> Y;                       // number of years to report
+  vector[Y] ty;                         // those years, decades from 2015
+  matrix[C, Y] wt;                      // population weights by country and year (each column sums to 1)
+}
+parameters {
+  real A;                                           // overall intercept (typical country, logit in 2015)
+  real B;                                           // overall slope (typical country, per decade)
+  real<lower=0> om_a;                               // spread of regional intercepts
+  real<lower=0> om_b;                               // spread of regional slopes
+  real<lower=0> sg_a;                               // spread of country intercepts within a region
+  real<lower=0> sg_b;                               // spread of country slopes within a region
+  real<lower=0> sg_e;                               // variation between a country's surveys beyond sampling error
+  vector[R] ua;                                     // standardised regional intercept deviations
+  vector[R] ub;                                     // standardised regional slope deviations
+  vector[C] za;                                     // standardised country intercept deviations
+  vector[C] zb;                                     // standardised country slope deviations
+}
+transformed parameters {
+  vector[C] a = (A + om_a * ua)[reg] + sg_a * za;   // country intercepts (logit in 2015)
+  vector[C] b = (B + om_b * ub)[reg] + sg_b * zb;   // country slopes (change in logit per decade)
+}
+model {
+  A ~ normal(a0, 1.5);                              // weakly informative intercept
+  B ~ normal(0, 1);                                 // weakly informative slope
+  om_a ~ normal(0, 1);                              // half-normal
+  om_b ~ normal(0, 0.5);                            // half-normal
+  sg_a ~ normal(0, 1);                              // half-normal
+  sg_b ~ normal(0, 0.5);                            // half-normal
+  sg_e ~ normal(0, 0.5);                            // half-normal survey-level residual
+  ua ~ std_normal();
+  ub ~ std_normal();
+  za ~ std_normal();
+  zb ~ std_normal();
+  y ~ normal(                                       // each survey's logit:
+    a[cty] + b[cty] .* t,                           //   its country's line
+    sqrt(square(se) + square(sg_e))                 //   sampling error + survey-level residual
+  );
+}
+generated quantities {
+  vector[Y] pw;                                                          // population-weighted proportion in each reported year
+  for (j in 1:Y) {
+    pw[j] = dot_product(                            // average of the country curves,
+      wt[, j],                                      //   weighted by population in year j
+      inv_logit(a + b * ty[j])
+    );
+  }
+}
+```
+
+```{r trend-fit}
+SV <- design_est("survey", "sought_any")                 # one design-based estimate per survey (71)
+SV <- merge(                                             # add country, region and year
+  SV,
+  D[, .(country = country[1], region = region[1], year = year[1]), by = survey],
+  by = "survey"
+)
+SV[, t := (year - 2015) / 10]                            # time in decades from 2015
+cs <- sort(unique(SV$country))                           # countries
+regs <- c("West", "Central", "East", "Southern")         # regions
+YRS <- c(2005, 2015, 2025)                               # years to report
+WY <- WPP[                                               # women aged 15-24 in those years
+  Time %in% YRS & AgeGrp %in% c("15-19", "20-24"),
+  .(f = sum(PopFemale)),
+  by = .(iso3 = ISO3_code, Time)
+]
+WY <- dcast(                                             # one row per country, one column per year
+  merge(POPS[country %in% cs], WY, by = "iso3"),
+  country ~ Time,
+  value.var = "f"
+)[match(cs, country)]
+wt <- sweep(                                             # year-specific population weights, each column summing to 1
+  as.matrix(WY[, -1]),
+  2,
+  colSums(as.matrix(WY[, -1])),
+  "/"
+)
+ft <- mod_trend$sample(
+  data = list(
+    S = nrow(SV),                                        # surveys
+    C = length(cs),                                      # countries
+    R = 4,                                               # regions
+    y = SV$logit,                                        # logit of each survey's proportion
+    se = SV$se,                                          # its standard error
+    t = SV$t,                                            # survey time
+    cty = match(SV$country, cs),                         # country index of each survey
+    reg = match(REG[cs], regs),                          # region index of each country
+    a0 = qlogis(0.3),                                    # prior centre for the intercept
+    Y = 3,                                               # years to report
+    ty = (YRS - 2015) / 10,                              # ... in decades from 2015
+    wt = wt                                              # population weights
+  ),
+  chains = 4,
+  iter_warmup = 2000,
+  iter_sampling = 2000,
+  adapt_delta = 0.995,
+  max_treedepth = 12,
+  seed = 20261023,
+  refresh = 0,
+  show_messages = FALSE
+)
+pw <- 100 * as_draws_matrix(ft$draws("pw"))              # population-weighted % in 2005, 2015, 2025 (draws)
+ch <- pw[, 3] - pw[, 1]                                  # change from 2005 to 2025, draw by draw
+q <- function(x) quantile(x, c(.5, .025, .975))
+kable(data.table(
+  year = YRS,
+  `sought any help %, population-weighted (95% CrI)` = sapply(1:3, function(j)
+    do.call(sprintf, c("%.1f (%.1f-%.1f)", as.list(q(pw[, j])))))
+))
+cat(sprintf(
+  "Change 2005-2025: %.1f percentage points (95%% CrI %.1f to %.1f); Pr(decline) = %.3f; OR per decade for a typical country = %.2f\n",
+  q(ch)[1],
+  q(ch)[2],
+  q(ch)[3],
+  mean(ch < 0),
+  exp(median(as_draws_matrix(ft$draws("B"))))
+))
+cat("The paper (NumPyro): 40.1% -> 26.0%, a fall of 14.1 percentage points (95% CrI 8.3 to 20.1); OR per decade 0.72\n")
+```
+
+# Points for discussion
+
+1. **Two stages vs one.** Stage 1 is design-based (weights, clusters, survey fixed effects, Firth); stage 2 is Bayesian. A one-stage mixed model gave the same answer (injury OR 2·09 vs 2·10). A fully Bayesian one-stage model with an effective-sample-size likelihood, as in Strain et al. 2026, is the natural next step.
+2. **The cascade is ordinal.** Each odds ratio here is for reaching *at least* a step. A continuation-ratio model would give effects for moving on from the previous step (for example, formal help among women who sought any help, 7·7%).
+3. **Mutual adjustment.** One model with every factor gives direct, not total, effects for several factors. Adjustment sets derived from a DAG (dagitty) would give one model per question.
+4. **Selection.** Everything is conditional on a woman having reported violence to the interviewer.
+
+```{r session}
+cat(
+  "cmdstan", cmdstan_version(),                          # software versions
+  "|", R.version.string, "\n"
+)
+```

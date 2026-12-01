@@ -64,6 +64,11 @@ pwt=pd.read_csv(Q/"P39pw_summary.csv").set_index(["outcome","scope"])
 r=pwt.loc[("sought_any","All")]; chk("pw trend sought fall", f"{-r.change_pp:.1f} percentage points (95% CrI {-r.change_hi:.1f} to {-r.change_lo:.1f};")
 chk("pw sought 2005 and 2025", f"from {r.pct_2005:.1f}% in 2005 to {r.pct_2025:.1f}% in 2025")
 r=pwt.loc[("formal","All")]; chk("pw formal rise", f"{r.change_pp:.1f} percentage points (95% CrI {r.change_lo:.1f} to {r.change_hi:.1f};")
+# one-stage Bayesian model and MRP (appendix table tab:onestage), read independently from the model outputs
+_os = pd.read_csv(R / "outputs/onestage/M1a_pooled.csv").set_index("term").loc["maritalformer"]
+chk("one-stage formerly in union", f"{_os.OR:.2f} ({_os.OR_lo:.2f}-{_os.OR_hi:.2f})")
+_m2 = pd.read_csv(R / "outputs/onestage/compare_M2_ssa.csv"); _m2 = _m2[(_m2.outcome == "sought_any") & (_m2["mode"] == 1)].iloc[0]
+chk("MRP sought any help, SSA", f"{_m2.est:.1f} ({_m2.lo:.1f}-{_m2.hi:.1f})")
 ok=sum(x[2] for x in checks)
 for lab,s,f in checks: print(("OK  " if f else "MISS"), lab, "|", s)
 print(f"\n{ok}/{len(checks)} numbers found in the PDF")

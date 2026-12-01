@@ -1,0 +1,601 @@
+---
+title: "Disclosure and help-seeking as a cascade of steps: one-stage, MRP and multilevel step models"
+subtitle: "Results of Plans 49 and 49a, written in the Statistical Rethinking (ulam) style. Working notes."
+author: "Samuel Tekle"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+    fig-width: 8
+    fig-height: 4.6
+bibliography: steps.bib
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+#| code-fold: true
+suppressPackageStartupMessages({
+  library(data.table)                                    # data handling
+  library(rethinking)                                    # ulam, precis, link
+  library(posterior)                                     # draws and diagnostics
+  library(ggplot2)                                       # plots
+  library(ggdist)                                        # posterior densities and intervals
+  library(patchwork)                                     # panels
+  library(knitr)                                         # tables
+})
+RR <- Sys.getenv("RR")
+O <- file.path(RR, "outputs/onestage")
+STEP <- c("1. Telling", "2. Seeking help | told", "3. Formal help | sought")
+COL <- c("#0072B2", "#E69F00", "#009E73")                # one colour per step, used throughout
+names(COL) <- STEP
+theme_set(theme_minimal(base_size = 11))
+have <- function(f) file.exists(file.path(O, f))
+# plain labels for the 18 model terms
+LAB <- c(agegrp = "Age (per year)", educprimary = "Primary education", educsecondaryP = "Secondary+ education",
+  wealthq = "Wealth quintile (per step)", urban = "Urban", maritalformer = "Formerly in union", maritalnever = "Never in union",
+  working = "Working", kids3 = "3+ children", media = "Media exposure", decisions2 = "Decision-making",
+  justify = "Justifies wife-beating", vtypesexual = "Sexual violence only", vtypeboth = "Physical and sexual",
+  perpnonpartner = "Non-partner only", perpboth = "Partner and non-partner", recent = "Violence in past 12 months",
+  private = "Interview in private")
+```
+
+# Summary
+
+| Question | Answer |
+|---|---|
+| Is the two-stage model needed? | No, but it is not misleading. The one-stage model reproduces 15–16 of 18 pooled odds ratios (M1). |
+| Do the survey weights matter once the design is modelled? | No. Log weight OR 1.02 (0.91–1.13), and MRP is within 0.3 pp of the design-based estimates for sub-Saharan Africa (M1c, M2). |
+| Is one ordinal outcome better than three binary ones? | One OR per factor across the cascade fits badly. **Step-specific** effects fit best, and the sequential (step) model is the natural form. |
+| What does the step model add? | It shows **where** each factor acts: telling, seeking help once told, or reaching formal services once help is sought. |
+
+# The cascade as steps
+
+Each survivor ends at one of four ordered levels:
+
+| Y | Level |
+|---|---|
+| 1 | told no one |
+| 2 | told someone, sought no help |
+| 3 | sought informal help only |
+| 4 | sought formal help |
+
+The levels are nested: formal ⇒ sought ⇒ told. This was verified in the data, with no exceptions.
+
+## Three ways to model an ordered outcome
+
+Let $\eta_{ik}=\alpha_k+x_i^\top\beta_k$. A "common effect" model forces $\beta_k=\beta$ for every $k$.
+
+| Model | Probability modelled | Reads as |
+|---|---|---|
+| Cumulative [@mccullagh1980] | $\operatorname{logit}\Pr(Y\ge k)=\eta_{ik}$ | reaching **at least** level $k$; the paper's three separate models are this with step-specific $\beta_k$ |
+| Sequential, also called stopping ratio or continuation ratio [@tutz1990] | $\operatorname{logit}\Pr(Y\ge k\mid Y\ge k-1)=\eta_{ik}$ | taking step $k$, **given** step $k-1$ was reached |
+| Adjacent category, i.e. partial credit [@masters1982] | $\operatorname{logit}\Pr(Y=k\mid Y\in\{k-1,k\})=\eta_{ik}$ | being at level $k$ rather than the level just below |
+
+The cascade is a process: a survivor first tells someone, then may seek help, then may reach a formal service. The sequential model describes exactly that process. Its category probabilities are products of step probabilities:
+
+$$\Pr(Y=1)=1-p_{1},\quad \Pr(Y=2)=p_{1}(1-p_{2}),\quad \Pr(Y=3)=p_1p_2(1-p_3),\quad \Pr(Y=4)=p_1p_2p_3,$$
+
+with $p_{k}=\operatorname{logit}^{-1}(\eta_{ik})$.
+
+## The likelihood factorises into one binary model per step
+
+Taking logs of the product above, each woman contributes one Bernoulli term for every step she was **at risk** of [@agresti2010, ch. 4; @burkner2019]. So the sequential model is a logistic regression on *expanded* data, with one row per woman per step at risk:
+
+| Step $k$ | Rows | Outcome |
+|---|---|---|
+| 1 | every survivor | told anyone |
+| 2 | women who told | sought any help |
+| 3 | women who sought help | formal help |
+
+```{r expansion}
+#| code-fold: true
+Q <- readRDS(file.path(O, "seq_data.rds"))
+S <- Q$S
+ex <- data.table(
+  woman = c("A", "B", "B", "C", "C", "C", "D", "D", "D"),
+  level = c("told no one", rep("told only", 2), rep("informal help", 3), rep("formal help", 3)),
+  step = c(1, 1, 2, 1, 2, 3, 1, 2, 3),
+  y = c(0, 1, 0, 1, 1, 0, 1, 1, 1)
+)
+kable(ex, caption = "Four example women and their expanded rows. A woman stops contributing after the first step she does not take.")
+kable(S[, .(rows = .N, events = sum(y), percent = round(100 * mean(y), 1)), by = .(step = STEP[step])],
+  caption = sprintf("Expanded data: %s women, %d surveys, %d countries.",
+    format(nrow(Q$women), big.mark = ","), uniqueN(S$survey), uniqueN(S$country)))
+```
+
+**How this relates to the paper.** The paper's odds ratios are for reaching *at least* a level, among all survivors. A factor that acts only at step 3 (e.g. urban residence and access to services) is diluted in the "sought any help" OR, which mixes steps 1 and 2. The step model separates these.
+
+## Which form fits best (Plan 49, M3)
+
+```{r loo}
+#| code-fold: true
+L <- list()
+for (m in c("srcs", "pcmcs", "pcm", "sr", "cum")) {
+  f <- file.path(O, sprintf("M3_%s_loo.rds", m))
+  if (file.exists(f)) L[[m]] <- readRDS(f)
+}
+lc <- as.data.frame(loo::loo_compare(L))
+lab <- c(
+  srcs = "Sequential, step-specific effects",
+  pcmcs = "Partial credit, step-specific effects",
+  pcm = "Partial credit, common effects",
+  sr = "Sequential, common effects",
+  cum = "Cumulative (proportional odds)"
+)
+kable(
+  data.table(Model = lab[rownames(lc)], `ELPD difference` = round(lc$elpd_diff, 1), SE = round(lc$se_diff, 1)),
+  caption = "PSIS-LOO [@vehtari2017], brms fits. Higher is better; the difference is relative to the best model."
+)
+```
+
+- **Common-effect models lose by 200–750 ELPD.** A single odds ratio per factor across the cascade is rejected.
+- **Sequential and partial credit models tie** once effects are step-specific (−9.8, SE 5.1). We use the sequential form because it matches the process and is fitted as three ordinary logistic regressions.
+
+# Multilevel pooling of the step probabilities (ulam, MA)
+
+## Model
+
+The question here: how do countries differ in each step, before any covariates? For country $c$ and step $k$ (unweighted counts):
+
+$$
+\begin{aligned}
+y_{ck} &\sim \operatorname{Binomial}(n_{ck},\,p_{ck}) \\
+\operatorname{logit} p_{ck} &= \bar a_k + v_{ck} \\
+v_c &\sim \operatorname{MVNormal}(0,\ \operatorname{diag}(\sigma)\,R\,\operatorname{diag}(\sigma)) \\
+\bar a_k &\sim \operatorname{Normal}(0,1.5),\quad \sigma_k\sim\operatorname{Exponential}(1),\quad R\sim\operatorname{LKJ}(2)
+\end{aligned}
+$$
+
+The correlation matrix $R$ asks whether countries where more survivors tell also convert telling into help [@mcelreath2020, ch. 14].
+
+```{r ma-code}
+#| eval: false
+mA <- ulam(
+  alist(
+    y ~ binomial(n, p),
+    logit(p) <- abar[step] + v[cid, step],                # step mean + country deviation
+    transpars> matrix[cid, 3]:v <- compose_noncentered(sigma, L_Rho, Z),
+    matrix[3, cid]:Z ~ normal(0, 1),
+    vector[3]:abar ~ normal(0, 1.5),
+    vector[3]:sigma ~ exponential(1),
+    cholesky_factor_corr[3]:L_Rho ~ lkj_corr_cholesky(2),
+    gq> matrix[3, 3]:Rho <<- Chol_to_Corr(L_Rho)
+  ),
+  data = dat, chains = 4, cores = 4, iter = 2000, warmup = 1000,
+  control = list(adapt_delta = 0.95), seed = 20261023, cmdstan = TRUE
+)
+```
+
+```{r ma-load}
+#| code-fold: true
+MA <- readRDS(file.path(O, "ulam_MA.rds"))
+A <- MA$agg
+cnt <- MA$countries
+post <- MA$post
+nd <- dim(post$v)[1]
+# posterior of every country x step probability
+pk <- rbindlist(lapply(1:3, function(k) rbindlist(lapply(seq_along(cnt), function(c)
+  data.table(country = cnt[c], step = k, draw = 1:nd, p = inv_logit(post$abar[, k] + post$v[, c, k]))))))
+# a new country: draw v from the population distribution
+newc <- rbindlist(lapply(1:nd, function(d) {
+  Sig <- diag(post$sigma[d, ]) %*% post$Rho[d, , ] %*% diag(post$sigma[d, ])
+  data.table(draw = d, step = 1:3, p = inv_logit(post$abar[d, ] + MASS::mvrnorm(1, rep(0, 3), Sig)))
+}))
+pr <- as.data.frame(MA$precis)[1:6, ]
+kable(round(pr[, c("mean", "5.5%", "94.5%", "rhat", "ess_bulk")], 3),
+  caption = "MA: step means (logit scale) and between-country SDs.")
+```
+
+## Pooling: how far each country moves
+
+Partial pooling moves each country's raw proportion towards the step mean. Countries with fewer women at risk move more [@mcelreath2020, ch. 13].
+
+```{r shrinkage}
+#| fig-height: 5.2
+#| fig-cap: "Raw country proportions (open circles, no pooling) and posterior means (filled, partial pooling) for each step. Arrows show the shrinkage; the dashed line is the step mean for a typical country. The x axis orders countries by the number of women at risk (fewest on the left)."
+sh <- pk[, .(post = mean(p)), by = .(country, step)]
+sh <- merge(sh, A[, .(country, step, raw = y / n, n)], by = c("country", "step"))
+sh[, ord := frank(n, ties.method = "first"), by = step]
+sh[, stepl := factor(STEP[step], STEP)]
+mu <- data.table(stepl = factor(STEP, STEP), m = inv_logit(apply(post$abar, 2, mean)))
+ggplot(sh, aes(ord)) +
+  geom_hline(data = mu, aes(yintercept = m), linetype = 2, colour = "grey40") +
+  geom_segment(aes(xend = ord, y = raw, yend = post), arrow = arrow(length = unit(0.08, "cm")), colour = "grey55") +
+  geom_point(aes(y = raw), shape = 1, size = 1.8) +
+  geom_point(aes(y = post, colour = stepl), size = 1.8) +
+  facet_wrap(~stepl, scales = "free_y") +
+  scale_colour_manual(values = COL, guide = "none") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Countries, ordered by women at risk (fewest → most)", y = "Probability of taking the step")
+```
+
+## The distribution of countries: posterior curves
+
+```{r curves}
+#| fig-height: 4.4
+#| fig-cap: "Grey curves: the posterior of each country's step probability. Coloured curve: the predicted distribution for a new country (population distribution plus uncertainty). The spread of the coloured curve is the between-country heterogeneity; the narrow grey curves show that most countries are well estimated."
+pk[, stepl := factor(STEP[step], STEP)]
+newc[, stepl := factor(STEP[step], STEP)]
+ggplot() +
+  stat_density(data = pk, aes(p, group = country), geom = "line", position = "identity", colour = "grey70", linewidth = 0.3) +
+  stat_density(data = newc, aes(p, y = after_stat(density) * 3, colour = stepl), geom = "line", linewidth = 1.1) +
+  facet_wrap(~stepl, scales = "free") +
+  scale_colour_manual(values = COL, guide = "none") +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Probability of taking the step", y = "Density (new-country curve scaled ×3)")
+```
+
+## Are the steps correlated across countries?
+
+```{r rho}
+#| fig-height: 3.4
+#| fig-cap: "Posterior of the between-country correlations of the step effects (filled), against the LKJ(2) prior (dashed curve). The prior is wide and centred on 0; any move away from it comes from the data."
+rh <- data.table(
+  pair = rep(c("Telling & seeking", "Telling & formal", "Seeking & formal"), each = nd),
+  r = c(post$Rho[, 1, 2], post$Rho[, 1, 3], post$Rho[, 2, 3])
+)
+lkj <- data.table(r = seq(-1, 1, length.out = 201))
+lkj[, d := 0.75 * (1 - r^2)]                              # LKJ(2) marginal for a 3x3 matrix: Beta(2, 2) on (r + 1) / 2
+ggplot(rh, aes(r)) +
+  stat_halfeye(fill = "#56B4E9", .width = c(0.5, 0.95)) +
+  geom_line(data = lkj, aes(r, d), linetype = 2) +
+  geom_vline(xintercept = 0, colour = "grey50") +
+  facet_wrap(~pair) +
+  labs(x = "Correlation between countries' step effects", y = "Density")
+```
+
+Countries where more survivors **tell** also have more help-seekers reaching **formal** services. Correlation 0.41, 95% interval about 0.15 to 0.63. Telling and seeking help once told are not correlated.
+
+## The country cascades
+
+```{r cascade}
+#| fig-height: 4.4
+#| fig-cap: "Posterior mean cascade for each country: the probability of reaching each level (told, sought help, formal help) is the product of the step probabilities. Thin grey lines are countries; the black line is a typical country (step means)."
+cc <- pk[, .(p = mean(p)), by = .(country, step)][order(country, step)]
+cc[, reach := cumprod(p), by = country]
+ty <- data.table(step = 1:3, reach = cumprod(inv_logit(apply(post$abar, 2, mean))))
+lv <- c("Told anyone", "Sought any help", "Formal help")
+ggplot(cc, aes(step, reach, group = country)) +
+  geom_line(colour = "grey70") +
+  geom_line(data = ty, aes(step, reach), inherit.aes = FALSE, linewidth = 1.2) +
+  geom_point(data = ty, aes(step, reach), inherit.aes = FALSE, size = 2) +
+  scale_x_continuous(breaks = 1:3, labels = lv) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  labs(x = NULL, y = "Probability of reaching the level")
+```
+
+# Factors by step, with country-varying effects (MB)
+
+## Model
+
+Each row $i$ is a woman at risk of step $k$, in PSU $h$, survey $s$ and country $c$:
+
+$$
+\begin{aligned}
+y_i &\sim \operatorname{Bernoulli}(p_i)\\
+\operatorname{logit} p_i &= \underbrace{\bar a_k + \sigma_c\,\xi_{kc} + \sigma_s\,\zeta_{ks}}_{\text{step, country and survey intercepts}} + \underbrace{\sigma_h\,u_h}_{\text{PSU}} + \sum_{j=1}^{18}\big(\beta_{kj} + \tau_{kj}\,z_{kcj}\big)\,x_{ij}\\
+\beta_{kj} &\sim \operatorname{Normal}(0,1),\qquad \tau_{kj}\sim\operatorname{Half\text{-}Normal}(0.5),\qquad z,\ \xi,\ \zeta,\ u \sim \operatorname{Normal}(0,1)\\
+\bar a_k &\sim \operatorname{Normal}(\operatorname{logit}0.3,\ 1.5),\qquad \sigma_c,\ \sigma_s,\ \sigma_h\sim\operatorname{Exponential}(1)
+\end{aligned}
+$$
+
+- $\beta_{kj}$ is the pooled log OR of factor $j$ at step $k$. $\tau_{kj}$ is how much it varies between countries. The priors are those of the paper's stage 2 [@rover2021].
+- Every varying effect is non-centred, written as mean + SD × standard normal [@mcelreath2020, §13.4; @betancourt2015].
+- **What is new compared with M3:** country-varying slopes and PSU intercepts. Without them, M3's intervals are too narrow.
+- **Not included (stated limitations):** a region level, correlated slopes and survey weights. The weights carry no information once the design is modelled (M1c, M2).
+
+## ulam specification
+
+The 18 slope terms are generated from the term list, so the ulam formula is written once:
+
+```{r mb-code}
+#| eval: false
+slope <- sprintf("(b_%1$s[step] + t_%1$s[step] * z_%1$s[step, cid]) * %1$s", TERMS)
+lp <- paste(c("abar[step] + sc * xi[step, cid] + ss * zeta[step, sid] + sh * u[hid]", slope), collapse = " + ")
+priors <- unlist(lapply(TERMS, function(j) c(
+  sprintf("vector[3]:b_%s ~ normal(0, 1)", j),            # pooled log OR at each step
+  sprintf("vector[3]:t_%s ~ half_normal(0, 0.5)", j),     # between-country SD at each step
+  sprintf("matrix[3, cid]:z_%s ~ normal(0, 1)", j)        # standardised country deviations
+)))
+flist <- lapply(c(
+  "y ~ bernoulli_logit(eta)",
+  paste("eta <-", lp),
+  "vector[3]:abar ~ normal(-0.85, 1.5)",                  # logit 0.3
+  "sc ~ exponential(1)", "ss ~ exponential(1)", "sh ~ exponential(1)",
+  "matrix[3, cid]:xi ~ normal(0, 1)",
+  "matrix[3, sid]:zeta ~ normal(0, 1)",
+  "vector[hid]:u ~ normal(0, 1)",
+  priors
+), str2lang)
+mB <- ulam(flist, data = dat, chains = 4, cores = 4, iter = 2000, warmup = 1000,
+  control = list(adapt_delta = 0.95), seed = 20261023, cmdstan = TRUE)
+```
+
+For the first term, the generated formula reads `(b_agegrp[step] + t_agegrp[step] * z_agegrp[step, cid]) * agegrp`, and so on for the other 17.
+
+**Computation.** ulam writes one long scalar expression per row, which is slow at 84,192 rows. A 4-country test did not finish 200 iterations in two hours. So the model is fitted with `m_seq_mb.stan`, a hand-vectorised Stan program with the same parameters, priors and likelihood. The two programs were checked line by line: `outputs/onestage/ulam_MB_generated.stan` is the ulam output.
+
+```{r mb-load}
+#| code-fold: true
+mb_ok <- have("stan_MB_summary.csv")
+if (mb_ok) {
+  MB <- fread(file.path(O, "stan_MB_summary.csv"))
+  meta <- readRDS(file.path(O, "stan_MB_meta.rds"))
+}
+```
+
+```{r mb-status}
+#| code-fold: true
+#| results: asis
+if (!mb_ok) cat("**MB is still running.** Results appear here when the fit finishes and the page is re-rendered.\n")
+if (mb_ok) {
+  dg <- MB[grepl("^(abar|sc|ss|sh|b|t)", variable)]
+  cat(sprintf("**Convergence:** max R-hat %.3f, min bulk ESS %.0f.\n", max(dg$rhat, na.rm = TRUE), min(dg$ess_bulk, na.rm = TRUE)))
+}
+```
+
+## Where each factor acts
+
+```{r mb-forest}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_summary.csv"))
+#| fig-height: 7
+#| fig-cap: "Pooled odds ratio of each factor at each step (posterior median and 95% credible interval; log scale). Each step is conditional on the one before. Dashed line = no association."
+fb <- MB[grepl("^b\\[", variable)]
+fb[, `:=`(stepl = factor(STEP[step], STEP), lab = factor(LAB[term], rev(LAB)))]
+ggplot(fb, aes(exp(mean), lab, colour = stepl)) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  geom_pointrange(aes(xmin = exp(q2.5), xmax = exp(q97.5)), position = position_dodge(width = 0.6), size = 0.25) +
+  scale_x_log10(breaks = c(0.5, 0.75, 1, 1.5, 2, 3)) +
+  scale_colour_manual(values = COL, name = NULL) +
+  labs(x = "Odds ratio (log scale)", y = NULL) +
+  theme(legend.position = "top")
+```
+
+## How to read a step model: a standard two-view display
+
+A sequential model has one odds ratio per factor **per step**, and each step is conditional on the one before. Read the results in two views:
+
+1. **Where does the factor act? (odds-ratio scale, figure above.)** Compare the three intervals for each factor. If the step-1 OR is above 1 and the step-3 OR is near 1, the factor makes women more likely to *tell* but does not help them *reach formal services*. The step-contrast table below tests this directly: a ratio of step ORs whose interval excludes 1 means the factor acts differently at the two steps.
+2. **How much does it change who gets where? (probability scale, figure below.)** ORs at later steps apply to a shrinking group of women, so a large step-3 OR can move few women. To see the size of the effect, multiply the step probabilities ($\Pr(\text{formal}) = p_1\,p_2\,p_3$), once with the factor present and once with it absent, averaged over the women in the data. Then read the difference in percentage points at each level.
+
+Always report both. An OR shows mechanism; a percentage-point difference shows public-health weight.
+
+```{r mb-cascade-abs}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_fit.rds"))
+#| fig-height: 7.5
+#| fig-cap: "Predicted share of all young women with violence who reach each level of the cascade, with the factor present (filled) or absent (open), for a typical country, survey and PSU. Predictions are averaged over 3,000 sampled women with their other characteristics unchanged (counterfactual standardisation). Median and 95% CrI from 800 posterior draws. The label gives the difference in percentage points at the formal-help level."
+fit <- readRDS(file.path(O, "stan_MB_fit.rds"))
+Q <- readRDS(file.path(O, "seq_data.rds"))
+set.seed(20261201)
+W <- Q$women[sample(.N, min(.N, 3000))]
+XW <- model.matrix(as.formula(paste("~", paste(c("agegrp","educ","wealthq","urban","marital","working","kids3","media","decisions2","justify","vtype","perp","recent","private"), collapse = " + "))), W)[, -1]
+colnames(XW) <- gsub("\\+", "P", colnames(XW)); XW <- XW[, meta$terms]
+dr <- as_draws_matrix(fit$draws(c("abar", "b")))
+dr <- unclass(as.matrix(dr))[sample(nrow(dr), 800), ]          # plain matrix, so dr[i, ] is a named vector
+K <- length(meta$terms)
+# sibling dummies of the same categorical variable: switched off when one is switched on
+GROUP <- list(educ = c("educprimary", "educsecondaryP"), marital = c("maritalformer", "maritalnever"),
+  vtype = c("vtypesexual", "vtypeboth"), perp = c("perpnonpartner", "perpboth"))
+sib <- function(j) { for (g in GROUP) if (j %in% g) return(g); j }
+BIN <- setdiff(meta$terms, c("agegrp", "wealthq"))        # continuous terms are left out of this view
+casc <- function(X, d) {                                  # mean share reaching each level, one draw
+  bm <- matrix(d[sprintf("b[%d,%d]", rep(1:3, each = K), rep(1:K, 3))], 3, K, byrow = TRUE)
+  p <- plogis(sweep(X %*% t(bm), 2, d[sprintf("abar[%d]", 1:3)], "+"))
+  c(told = mean(p[, 1]), sought = mean(p[, 1] * p[, 2]), formal = mean(p[, 1] * p[, 2] * p[, 3]))
+}
+ab <- rbindlist(lapply(BIN, function(j) {
+  X1 <- XW; X1[, sib(j)] <- 0; X0 <- X1; X1[, j] <- 1
+  r <- t(sapply(seq_len(nrow(dr)), function(i) { d <- dr[i, ]; c(casc(X1, d), casc(X0, d)) }))
+  lv <- c("told", "sought", "formal")
+  rbindlist(list(
+    data.table(term = j, level = lv, arm = "present", med = apply(r[, 1:3], 2, median), lo = apply(r[, 1:3], 2, quantile, 0.025), hi = apply(r[, 1:3], 2, quantile, 0.975)),
+    data.table(term = j, level = lv, arm = "absent", med = apply(r[, 4:6], 2, median), lo = apply(r[, 4:6], 2, quantile, 0.025), hi = apply(r[, 4:6], 2, quantile, 0.975)),
+    data.table(term = j, level = paste0("diff_", lv), arm = "diff", med = apply(r[, 1:3] - r[, 4:6], 2, median),
+      lo = apply(r[, 1:3] - r[, 4:6], 2, quantile, 0.025), hi = apply(r[, 1:3] - r[, 4:6], 2, quantile, 0.975))))
+}))
+fwrite(ab, file.path(O, "MB_cascade_absolute.csv"))
+pl <- ab[arm != "diff"][, `:=`(level = factor(level, c("told", "sought", "formal"), c("Told anyone", "Sought any help", "Formal help")),
+  lab = factor(LAB[term], LAB[BIN]))]
+lb <- ab[level == "diff_formal"][, lab := factor(LAB[term], LAB[BIN])]
+lb[, txt := sprintf("formal %+.1f pp (%+.1f to %+.1f)", 100 * med, 100 * lo, 100 * hi)]
+ggplot(pl, aes(level, med, group = arm)) +
+  geom_line(aes(linetype = arm), colour = "grey40") +
+  geom_pointrange(aes(ymin = lo, ymax = hi, shape = arm), size = 0.25, fill = "white") +
+  geom_text(data = lb, aes(x = 3, y = 0.62, label = txt), inherit.aes = FALSE, hjust = 1, size = 2.5) +
+  facet_wrap(~lab, ncol = 4) +
+  scale_shape_manual(values = c(present = 16, absent = 21), name = NULL) +
+  scale_linetype_manual(values = c(present = 1, absent = 2), name = NULL) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 0.65)) +
+  labs(x = NULL, y = "Share of all women with violence reaching the level") +
+  theme(legend.position = "top", axis.text.x = element_text(size = 7, angle = 20, hjust = 1))
+```
+
+```{r mb-pp-table}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_fit.rds"))
+f <- function(m, l, h) sprintf("%+.1f (%+.1f to %+.1f)", 100 * m, 100 * l, 100 * h)
+tb <- dcast(ab[arm == "diff"], term ~ level, value.var = c("med", "lo", "hi"))
+tb <- tb[, .(Factor = LAB[term], `Told anyone` = f(med_diff_told, lo_diff_told, hi_diff_told),
+  `Sought any help` = f(med_diff_sought, lo_diff_sought, hi_diff_sought), `Formal help` = f(med_diff_formal, lo_diff_formal, hi_diff_formal))]
+kable(tb[match(LAB[BIN], Factor)], caption = "Difference in the share of all women with violence reaching each level, factor present minus absent (percentage points, median and 95% CrI; typical country, survey and PSU).")
+```
+
+## Posterior distributions for the key factors
+
+```{r mb-densities}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_fit.rds"))
+#| fig-height: 6
+#| fig-cap: "Full posterior of the pooled OR at each step for six factors (densities, with 50% and 95% intervals). Where the curves for different steps separate, the factor acts differently across the cascade."
+fit <- readRDS(file.path(O, "stan_MB_fit.rds"))
+KEY <- c("vtypeboth", "maritalformer", "perpboth", "urban", "working", "maritalnever")
+idx <- match(KEY, meta$terms)
+dr <- as_draws_df(fit$draws(sprintf("b[%d,%d]", rep(1:3, length(idx)), rep(idx, each = 3))))
+dl <- melt(as.data.table(dr)[, !c(".chain", ".iteration", ".draw")], measure.vars = patterns("^b"), variable.name = "v", value.name = "lor")
+dl[, `:=`(
+  step = as.integer(sub("b\\[(\\d),.*", "\\1", v)),
+  term = meta$terms[as.integer(sub(".*,(\\d+)\\]", "\\1", v))]
+)]
+dl[, `:=`(stepl = factor(STEP[step], STEP), lab = factor(LAB[term], LAB[KEY]))]
+ggplot(dl, aes(exp(lor), fill = stepl)) +
+  stat_halfeye(alpha = 0.55, .width = c(0.5, 0.95), point_size = 1) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  facet_wrap(~lab, scales = "free_x") +
+  scale_x_log10() +
+  scale_fill_manual(values = COL, name = NULL) +
+  labs(x = "Odds ratio (log scale)", y = NULL) +
+  theme(legend.position = "top", axis.text.y = element_blank())
+```
+
+## Step contrasts
+
+```{r mb-contrasts}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_fit.rds"))
+B <- as_draws_matrix(fit$draws("b"))
+K <- length(meta$terms)
+ct <- rbindlist(lapply(1:K, function(j) {
+  d31 <- B[, sprintf("b[3,%d]", j)] - B[, sprintf("b[1,%d]", j)]
+  d21 <- B[, sprintf("b[2,%d]", j)] - B[, sprintf("b[1,%d]", j)]
+  f <- function(x) sprintf("%.2f (%.2f–%.2f)", exp(median(x)), exp(quantile(x, 0.025)), exp(quantile(x, 0.975)))
+  data.table(Factor = LAB[meta$terms[j]], `Seeking vs telling` = f(d21), `Formal vs telling` = f(d31))
+}))
+kable(ct, caption = "Ratio of step ORs (posterior median, 95% CrI). A ratio of 1 means the factor acts equally at both steps.")
+```
+
+## How much do countries differ?
+
+```{r mb-tau}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_summary.csv"))
+#| fig-height: 6
+#| fig-cap: "Between-country SD τ of each factor's log OR, by step (posterior median and 95% CrI), against the Half-Normal(0.5) prior median (dotted line, 0.34). Values near 0 mean the effect is shared across countries."
+ft <- MB[grepl("^t\\[", variable)]
+ft[, `:=`(stepl = factor(STEP[step], STEP), lab = factor(LAB[term], rev(LAB)))]
+ggplot(ft, aes(mean, lab, colour = stepl)) +
+  geom_vline(xintercept = 0.337, linetype = 3) +
+  geom_pointrange(aes(xmin = q2.5, xmax = q97.5), position = position_dodge(width = 0.6), size = 0.25) +
+  scale_colour_manual(values = COL, name = NULL) +
+  labs(x = "Between-country SD of the log OR (τ)", y = NULL) +
+  theme(legend.position = "top")
+```
+
+## Pooling of country slopes
+
+```{r mb-shrink}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_fit.rds"))
+#| fig-height: 4.4
+#| fig-cap: "Formerly in union: each country's own estimate at each step (open circles; separate logistic regression with the same covariates and survey intercepts, shown when it converged) and its partially pooled estimate from MB (filled). Lines link the two. Small countries with extreme separate estimates are pulled furthest towards the pooled OR (dashed)."
+j <- match("maritalformer", meta$terms)
+C <- length(meta$countries)
+Bc <- as_draws_matrix(fit$draws(sprintf("B[%d,%d]", 1:(3 * C), j)))
+pp <- data.table(step = rep(1:3, each = C), country = rep(meta$countries, 3), pooled = colMeans(Bc))
+np <- rbindlist(lapply(1:3, function(k) rbindlist(lapply(meta$countries, function(cn) {
+  d <- S[step == k & country == cn]
+  if (nrow(d) < 100 || sum(d$y) < 10 || sum(d$maritalformer) < 10) return(NULL)
+  f <- if (uniqueN(d$survey) > 1) y ~ . + factor(survey) else y ~ .
+  m <- try(glm(f, binomial, data = d[, c("y", meta$terms, if (uniqueN(d$survey) > 1) "survey"), with = FALSE]), silent = TRUE)
+  if (inherits(m, "try-error") || !m$converged) return(NULL)
+  data.table(step = k, country = cn, raw = coef(m)[["maritalformer"]])
+}))))
+sp <- merge(pp, np, by = c("step", "country"))
+sp <- sp[abs(raw) < 4]                                    # drop separated fits from the display
+sp[, stepl := factor(STEP[step], STEP)]
+ggplot(sp, aes(y = reorder(country, pooled))) +
+  geom_vline(data = MB[variable %in% sprintf("b[%d,%d]", 1:3, j)][, stepl := factor(STEP[step], STEP)], aes(xintercept = exp(mean)), linetype = 2) +
+  geom_segment(aes(x = exp(raw), xend = exp(pooled), yend = reorder(country, pooled)), colour = "grey60") +
+  geom_point(aes(x = exp(raw)), shape = 1) +
+  geom_point(aes(x = exp(pooled), colour = stepl)) +
+  facet_wrap(~stepl, scales = "free_x") +
+  scale_x_log10() +
+  scale_colour_manual(values = COL, guide = "none") +
+  labs(x = "Odds ratio, formerly in union (log scale)", y = NULL) +
+  theme(axis.text.y = element_text(size = 6))
+```
+
+## MB against the sequential model without country slopes
+
+```{r mb-vs-srcs}
+#| eval: !expr file.exists(file.path(Sys.getenv("RR"), "outputs/onestage/stan_MB_summary.csv"))
+sr <- fread(file.path(O, "M3_srcs_steps.csv"))
+sr[, `:=`(term = sub("\\[.*", "", par), step = as.integer(sub(".*\\[(\\d)\\]", "\\1", par)))]
+cmp <- merge(fb[, .(term, step, OR_MB = exp(mean), lo_MB = exp(q2.5), hi_MB = exp(q97.5))],
+  sr[, .(term, step, OR_srcs = OR, lo_srcs = lo, hi_srcs = hi)], by = c("term", "step"))
+cmp[, `:=`(width_ratio = log(hi_MB / lo_MB) / log(hi_srcs / lo_srcs),
+  same_call = (lo_MB > 1 | hi_MB < 1) == (lo_srcs > 1 | hi_srcs < 1))]
+cat(sprintf("Median interval width, MB vs no-slope model: ×%.1f. Same 'acts at this step' call: %d of %d.\n",
+  median(cmp$width_ratio), sum(cmp$same_call), nrow(cmp)))
+```
+
+# One stage vs two stages (Plan 49, M1)
+
+```{r m1}
+#| fig-height: 6.5
+#| fig-cap: "Pooled OR for sought any help: the paper's two-stage estimate (M0) and the one-stage Bernoulli model on the same 27 countries (M1a) and on all 33 (M1b). 95% intervals; log scale."
+M0 <- fread(file.path(RR, "outputs/tables/P33_youth_v3/A3_pooled_numpyro.csv"))[source == "DHS" & model == "main" & outcome == "sought_any"]
+m1 <- rbind(
+  M0[, .(model = "M0: two-stage (paper)", term, OR, lo = OR_lo, hi = OR_hi)],
+  fread(file.path(O, "M1a_pooled.csv"))[, .(model = "M1a: one-stage, 27 countries", term, OR, lo = OR_lo, hi = OR_hi)],
+  fread(file.path(O, "M1b_pooled.csv"))[, .(model = "M1b: one-stage, 33 countries", term, OR, lo = OR_lo, hi = OR_hi)]
+)
+m1[, term := gsub("\\+", "P", term)]
+m1 <- m1[term %in% names(LAB)][, lab := factor(LAB[term], rev(LAB))]
+ggplot(m1, aes(OR, lab, colour = model)) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), position = position_dodge(width = 0.6), size = 0.25) +
+  scale_x_log10() +
+  scale_colour_manual(values = c("black", "#CC79A7", "#56B4E9"), name = NULL) +
+  labs(x = "Odds ratio, sought any help (log scale)", y = NULL) +
+  theme(legend.position = "top")
+```
+
+# Model-based vs design-based levels (Plan 49, M2)
+
+```{r m2}
+#| fig-height: 4
+#| fig-cap: "Country percentages: design-based (survey-weighted, x) against unweighted MRP [@gelman1997] and MRPW [@gelman2026] (y). The diagonal is perfect agreement. Countries off the line are small ones, where MRP borrows strength."
+m2 <- fread(file.path(O, "compare_M2_country.csv"))[mode %in% c(1, 3)]
+m2[, `:=`(est_type = c("Unweighted MRP", "", "MRPW")[mode],
+  outcome = factor(outcome, c("told", "sought_any", "formal"), c("Told anyone", "Sought any help", "Formal help")))]
+ggplot(m2, aes(db, est, colour = est_type)) +
+  geom_abline(linetype = 2) +
+  geom_point(alpha = 0.8) +
+  facet_wrap(~outcome, scales = "free") +
+  scale_colour_manual(values = c("#D55E00", "#0072B2"), name = NULL) +
+  labs(x = "Design-based (%)", y = "Model-based (%)") +
+  theme(legend.position = "top")
+```
+
+# Diagnostics
+
+```{r diag}
+#| code-fold: true
+dg <- list()
+for (m in c("M1a", "M1b", "M1c")) {
+  x <- fread(file.path(O, sprintf("%s_pooled.csv", m)))
+  dg[[m]] <- data.table(Model = m, `R-hat max` = max(x$rhat_max), Divergences = x$divergences[1])
+}
+for (f in list.files(O, "^M2_.*_diag\\.csv$")) {
+  x <- fread(file.path(O, f))
+  dg[[f]] <- data.table(Model = sub("_diag\\.csv", "", f), `R-hat max` = x$rhat_max, Divergences = x$divergences)
+}
+dg[["MA"]] <- data.table(Model = "MA (ulam)", `R-hat max` = max(MA$precis$rhat, na.rm = TRUE), Divergences = NA)
+if (mb_ok) dg[["MB"]] <- data.table(Model = "MB (Stan, factors by step)", `R-hat max` = max(MB$rhat, na.rm = TRUE), Divergences = 0L)
+kable(rbindlist(dg)[, `R-hat max` := round(`R-hat max`, 3)], caption = "Convergence. Rule: R-hat ≤ 1.01 and divergences < 1% of draws.")
+```
+
+The MRPW fits miss the rule for two background parameters, the mean log SD of the weight model and the PSU SD. Their country percentages converge (R-hat ≤ 1.004). The Plan 49a reruns (told, original parameterisation with more iterations; formal, centred) have no divergences and come close: R-hat 1.013 and 1.016, so they still just miss 1.01.
+
+MB (26 hours, 4 × 1,000 draws) has no divergences. Its largest R-hat is 1.012, for the between-country SD of the step intercepts, $\sigma_c$ (bulk ESS 270). Every factor effect $\beta_{kj}$ and $\tau_{kj}$ has R-hat ≤ 1.005. The step-by-factor conclusions do not depend on the one variance parameter that misses the rule.
+
+# What goes into the paper
+
+- **Methods, one sentence:** a one-stage Bayesian logistic model and MRP give the same conclusions as the two-stage, design-based analysis. Results go in an appendix table.
+- **The step model** goes in as a secondary analysis showing where each factor acts in the cascade. That depends on MB meeting the convergence rule.
+- **The two-stage, design-based analysis stays primary.** It is transparent, handles the design directly, and the alternatives agree with it.
+
+# References
